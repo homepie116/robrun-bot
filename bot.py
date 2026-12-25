@@ -1,11 +1,14 @@
 # -*- coding: utf-8 -*-
 """ROBRUN clan decoder manager - Discord bot v2."""
 import asyncio
+import hashlib
 import json
 import os
 import re
 import sys
+import time
 import traceback
+import urllib.request
 sys.stdout.reconfigure(line_buffering=True)
 sys.stderr.reconfigure(line_buffering=True)
 from datetime import datetime, timezone, timedelta
@@ -817,15 +820,89 @@ bot.tree.add_command(highland)
 
 _view_registered = False
 
+# ---- 自動更新（GitHub） ----
+# 60秒ごとにGitHub上のファイルと比較し、変わっていたら差し替える。
+# bot.pyが変わった時だけプロセスを再起動する。取得失敗時は何もしない。
+AUTO_UPDATE_BASE = "https://raw.githubusercontent.com/homepie116/robrun-bot/main"
+AUTO_UPDATE_FILES = ("bot.py", "map-bg.png", "requirements.txt")
+_auto_update_started = False
+
+
+def _fetch_remote(name):
+    # ?t= でCDNキャッシュを避けて最新を取りに行く
+    url = f"{AUTO_UPDATE_BASE}/{name}?t={int(time.time())}"
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "robrun-bot-autoupdate", "Cache-Control": "no-cache"},
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return resp.read()
+
+
+def _check_auto_update():
+    """更新があればファイルを差し替える。bot.pyを差し替えたらTrue。"""
+    restart = False
+    for name in AUTO_UPDATE_FILES:
+        try:
+            remote = _fetch_remote(name)
+        except Exception as e:
+            print(f"自動更新: {name} の取得に失敗したよ（{e}）")
+            continue
+        if not remote:
+            continue
+        path = os.path.join(BASE, name)
+        try:
+            with open(path, "rb") as f:
+                local = f.read()
+        except OSError:
+            local = b""
+        if hashlib.sha256(local).digest() == hashlib.sha256(remote).digest():
+            continue
+        if name == "bot.py":
+            try:
+                compile(remote, "bot.py", "exec")
+            except SyntaxError as e:
+                print(f"自動更新: 新しいbot.pyに構文エラーがあるので適用しないよ（{e}）")
+                continue
+            if b"__main__" not in remote:
+                print("自動更新: 新しいbot.pyが不完全みたいなので適用しないよ")
+                continue
+        tmp = path + ".update-tmp"
+        with open(tmp, "wb") as f:
+            f.write(remote)
+        os.replace(tmp, path)
+        print(f"自動更新: {name} を更新したよ")
+        if name == "bot.py":
+            restart = True
+    return restart
+
+
+async def _auto_update_loop():
+    while True:
+        await asyncio.sleep(60)
+        try:
+            restart = await asyncio.to_thread(_check_auto_update)
+        except Exception:
+            traceback.print_exc()
+            continue
+        if restart:
+            print("自動更新: 新しいbot.pyで再起動するよ", flush=True)
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os.execv(sys.executable, [sys.executable] + sys.argv)
+
 
 @bot.event
 async def on_ready():
-    global _view_registered
+    global _view_registered, _auto_update_started
     if not _view_registered:
         bot.add_view(DecoderBoardButtons())
         bot.add_view(BaseBoardButtons())
         bot.add_view(HighlandButtons())
         _view_registered = True
+    if not _auto_update_started:
+        _auto_update_started = True
+        asyncio.create_task(_auto_update_loop())
     for guild in bot.guilds:
         bot.tree.copy_global_to(guild=guild)
         await bot.tree.sync(guild=guild)
