@@ -1016,6 +1016,7 @@ CHANGELOG = [
     {"date": "2026-12-25", "text": "未配置区画は点線表示"},
     {"date": "2026-12-25", "text": "BAN機能（管理者パスワード制）"},
     {"date": "2026-12-25", "text": "住所リスト追加（Lv1/Lv2地区も登録可能）"},
+    {"date": "2026-12-25", "text": "アプリから住所リストへ直接登録（Highlandsも登録可能）"},
 ]
 
 _DISCORD_API = "https://discord.com/api"
@@ -1093,8 +1094,9 @@ def _save_map_bans():
     os.replace(tmp, MAP_BANS_PATH)
 
 
-# 住所リストの手動登録分（Lv1/Lv2地区）。Highlands分は地図データから自動生成する。
-ADDRESS_DISTRICTS = ["Rivertown", "Fallrock", "El Peso",
+# 住所リストの手動登録分。Highlandsは地図データからも自動生成し、
+# 同じ名前・土地No.の手動分がある場合は表示側で手動分を優先する。
+ADDRESS_DISTRICTS = ["Highlands", "Rivertown", "Fallrock", "El Peso",
                      "Dustbowl", "Redstone", "Fairfield", "Rustvale", "Loneford", "Cascadas"]
 
 
@@ -1102,7 +1104,11 @@ def _sanitize_address(raw):
     if not isinstance(raw, dict):
         return None
     district = str(raw.get("district") or "").strip()
-    if district not in ADDRESS_DISTRICTS:
+    # アプリ側の表示名（例: "Fairfield - Lv1"）でも受け付ける
+    district = re.sub(r"\s*-\s*Lv\d+\s*$", "", district, flags=re.I).strip()
+    district = next((d for d in ADDRESS_DISTRICTS
+                     if d.lower() == district.lower()), "")
+    if not district:
         return None
     try:
         settlement = int(raw.get("settlement"))
@@ -1441,11 +1447,13 @@ button.danger{background:#8c1d1d;color:#fff;margin-top:auto}
 <div id="addrModal"><div id="addrBox">
  <div style="display:flex;align-items:center"><span style="font-weight:bold;font-size:17px">住所リスト</span><span style="flex:1"></span><button class="sub" id="addrClose">閉じる</button></div>
  <input id="addrSearch" type="text" placeholder="名前・地区・土地No.で検索">
+ <div id="addrMsg" style="display:none;color:#9fe8a8;font-weight:bold"></div>
  <div id="addrList">読み込み中…</div>
  <div id="addrForm">
-  <div id="addrFormTitle">Lv1/Lv2地区の住民を登録</div>
+  <div id="addrFormTitle">住民を登録</div>
   <div class="row2">
    <select id="addrDistrict">
+    <option>Highlands</option>
     <option>Rivertown</option><option>Fallrock</option><option>El Peso</option>
     <option>Dustbowl</option><option>Redstone</option><option>Fairfield</option>
     <option>Rustvale</option><option>Loneford</option><option>Cascadas</option>
@@ -1612,12 +1620,18 @@ const DISTRICT_ORDER=['Highlands','Rivertown','Fallrock','El Peso',
 let ADDRESSES=[],editingAddrId=null;
 function addrRows(){
  const rows=[];
+ const manualKeys=new Set(ADDRESSES.map(a=>
+  a.district+'|'+a.settlement+'|'+String(a.name||'').trim().toLowerCase()));
  for(let n=1;n<=51;n++){
   const houses=S(n).houses||{};
   for(const p in houses){
    const h=houses[p];
-   if(h.clan)rows.push({district:'Highlands',settlement:n,
-    name:h.resident||'名前未登録',place:h.note||'',manual:false});
+   if(!h.clan)continue;
+   const nm=h.resident||'名前未登録';
+   // 同じ名前・土地No.の手動登録があれば、そちらを優先して重複表示しない
+   if(manualKeys.has('Highlands|'+n+'|'+nm.trim().toLowerCase()))continue;
+   rows.push({district:'Highlands',settlement:n,
+    name:nm,place:h.note||'',manual:false});
   }
  }
  for(const a of ADDRESSES)rows.push({district:a.district,settlement:a.settlement,
@@ -1633,8 +1647,9 @@ function renderAddresses(){
   const hay=(r.name+' '+r.district+' '+r.settlement+' '+r.place).toLowerCase();
   if(q&&!hay.includes(q))continue;
   if(r.district!==lastDistrict){html+='<div class="addrHead">'+esc(r.district)+'</div>';lastDistrict=r.district}
-  html+='<div class="addrRow'+(r.manual?'':' clickable')+'"'
-   +(r.manual?'':' data-land="'+r.settlement+'" data-resident="'+esc(r.name)+'"')+'>'
+  const clickable=r.district==='Highlands';
+  html+='<div class="addrRow'+(clickable?' clickable':'')+'"'
+   +(clickable?' data-land="'+r.settlement+'" data-resident="'+esc(r.name)+'"':'')+'>'
    +'<span class="an">'+esc(r.name)+'</span>'
    +'<span>'+esc(r.district)+' No.'+r.settlement+'</span>'
    +(r.place?'<span class="ap">'+esc(r.place)+'</span>':'')
@@ -1651,11 +1666,13 @@ function renderAddresses(){
    openDetail(+el.dataset.land);renderPlots();
   };
  });
- document.querySelectorAll('[data-addredit]').forEach(b=>b.onclick=()=>{
+ document.querySelectorAll('[data-addredit]').forEach(b=>b.onclick=e=>{
+  e.stopPropagation();
   const a=ADDRESSES.find(x=>x.id===b.dataset.addredit);
   if(a)fillAddrForm(a);
  });
- document.querySelectorAll('[data-addrdelete]').forEach(b=>b.onclick=()=>{
+ document.querySelectorAll('[data-addrdelete]').forEach(b=>b.onclick=e=>{
+  e.stopPropagation();
   const a=ADDRESSES.find(x=>x.id===b.dataset.addrdelete);
   if(!a)return;
   requireAuth(async()=>{
@@ -1677,16 +1694,48 @@ async function loadAddresses(){
 }
 function fillAddrForm(a){
  editingAddrId=a.id||null;
- if(DISTRICT_ORDER.slice(1).includes(a.district))$('addrDistrict').value=a.district;
+ const dist=String(a.district||'').replace(/\s*-\s*Lv\d+\s*$/i,'').trim();
+ if(DISTRICT_ORDER.includes(dist))$('addrDistrict').value=dist;
  $('addrSettlement').value=a.settlement||'';
  $('addrName').value=a.name||'';
  $('addrPlace').value=a.place||'';
- $('addrFormTitle').textContent=editingAddrId?'住所を編集':'Lv1/Lv2地区の住民を登録';
+ $('addrFormTitle').textContent=editingAddrId?'住所を編集':'住民を登録';
  $('addrSave').textContent=editingAddrId?'変更を保存':'登録する';
  $('addrCancel').style.display=editingAddrId?'':'none';
 }
 function clearAddrForm(){
  fillAddrForm({district:$('addrDistrict').value,settlement:'',name:'',place:''});
+}
+function showAddrMsg(text,ok){
+ const el=$('addrMsg');el.textContent=text;el.style.display='block';
+ el.style.color=ok===false?'#ff8a8a':'#9fe8a8';
+}
+async function autoRegisterAddress(prefill){
+ // アプリ連携: ?address=1&register=1&auto=1 で開いたら確認なしで登録する
+ if(!(prefill.name||'').trim()||!(prefill.settlement>=1&&prefill.settlement<=51)){
+  showAddrMsg('登録する住所の情報が足りないよ。下のフォームから登録してね。',false);return;
+ }
+ if(token&&me&&me.is_banned){showAddrMsg('BANされているため編集できないよ。',false);return}
+ if(!(token&&me)){
+  showAddrMsg('登録にはDiscordログインが必要だよ。ログイン後に自動で登録するね。',false);
+  if(confirm('住所を登録するにはDiscordログインが必要だよ。ログイン画面へ行く？')){
+   location.href='auth/login?next='+encodeURIComponent(location.search||'');
+  }
+  return;
+ }
+ showAddrMsg('登録中…');
+ try{
+  const r=await fetch('api/address/save',{method:'POST',headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({token:token,id:'',district:prefill.district,
+    settlement:prefill.settlement,name:prefill.name.trim(),place:(prefill.place||'').trim()})});
+  const j=await r.json().catch(()=>({}));
+  if(!r.ok){showAddrMsg(j.error||'登録できなかった。',false);return}
+  showAddrMsg('登録しました：'+j.address.name+'（'+j.address.district+' No.'+j.address.settlement+'）');
+  clearAddrForm();
+  await loadAddresses();renderAddresses();
+  // 再読み込みで二重に走らないようauto系パラメータを外す
+  history.replaceState(null,'',location.pathname+'?address=1');
+ }catch(e){showAddrMsg('登録できなかった。',false)}
 }
 async function openAddresses(prefill){
  $('addrModal').style.display='flex';
@@ -1935,8 +1984,10 @@ async function init(){
  const district=q.get('district'),settlement=parseInt(q.get('settlement'),10);
  const name=q.get('name')||'',place=q.get('place')||'';
  if(q.get('address')==='1'){
-  openAddresses(q.get('register')==='1'
-   ?{district:district||'',settlement:settlement||'',name:name,place:place}:null);
+  const prefill=q.get('register')==='1'
+   ?{district:district||'',settlement:settlement||'',name:name,place:place}:null;
+  await openAddresses(prefill);
+  if(prefill&&q.get('auto')==='1')await autoRegisterAddress(prefill);
   return;
  }
  if(q.get('help')==='1'||q.get('register')==='1'){
@@ -2232,6 +2283,20 @@ async def _map_api_address_save(request):
                              " / " + entry["place"] if entry["place"] else ""))
                 return _map_json({"ok": True, "address": entry})
         return _map_json({"ok": False, "error": "その住所が見つからなかったよ。"}, status=404)
+    # 同じ名前＋地区＋土地No.が既にあれば重複させず更新する
+    for i, a in enumerate(MAP_ADDRESSES):
+        if (a.get("district") == entry["district"]
+                and a.get("settlement") == entry["settlement"]
+                and str(a.get("name") or "").strip().lower()
+                == entry["name"].strip().lower()):
+            entry["id"] = a.get("id") or _secrets.token_hex(8)
+            MAP_ADDRESSES[i] = entry
+            _save_map_addresses()
+            _map_log(user, "address",
+                     "住所リストを変更: %s（%s No.%d%s）" % (
+                         entry["name"], entry["district"], entry["settlement"],
+                         " / " + entry["place"] if entry["place"] else ""))
+            return _map_json({"ok": True, "address": entry, "updated": True})
     entry["id"] = _secrets.token_hex(8)
     MAP_ADDRESSES.append(entry)
     _save_map_addresses()
