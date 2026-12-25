@@ -1228,6 +1228,7 @@ body{margin:0;background:#1b1b1d;color:#f3ecdf;font-family:"Yu Gothic UI","Hirag
 .plot.clan{background:#1d4e89;border-color:#6db3ff}
 .plot.sel{outline:3px solid #fff}
 .plot .chest{width:14px;height:14px;top:-7px;right:-7px}
+.plot .pnum{opacity:.45;font-size:clamp(8px,.8vw,11px);font-weight:normal;pointer-events:none}
 @keyframes blink{0%,100%{background:#c02626;box-shadow:0 0 0 0 rgba(255,60,60,.8)}50%{background:#ff5555;box-shadow:0 0 0 14px rgba(255,60,60,0)}}
 .plot.alert{animation:blink .8s infinite;border-color:#fff;color:#fff;z-index:2}
 #dSide{flex:1;min-width:260px;display:flex;flex-direction:column;gap:10px;background:#2a1c0d;border:1px solid #4a3517;border-radius:12px;padding:14px}
@@ -1510,7 +1511,7 @@ function renderPlots(){
    +(h&&alertName&&h.resident===alertName?' alert':'');
   b.style.left=x+'%';b.style.top=y+'%';
   b.style.transform='translate(-50%,-50%) rotate('+(PLOT_ROT[p]||0)+'deg)';
-  b.innerHTML=(h&&h.raid?CHEST:'');
+  b.innerHTML='<span class="pnum" style="transform:rotate('+(-(PLOT_ROT[p]||0))+'deg)">'+p+'</span>'+(h&&h.raid?CHEST:'');
   b.onclick=()=>plotClick(p);
   wrap.appendChild(b);
  }
