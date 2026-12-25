@@ -1010,6 +1010,7 @@ MAP_ADDRESSES_PATH = os.path.join(BASE, "map_addresses.json")
 # 新しいものを先頭に追記する。履歴モーダルの「更新履歴」タブに表示される。
 # date は "YYYY-MM-DD HH:MM" 形式で時刻まで書くこと（今後の追記も同様）。
 CHANGELOG = [
+    {"date": "2026-12-25 21:35", "text": "マップの六角形をタップしても詳細が開かないことがある問題を修正"},
     {"date": "2026-12-25 14:13", "text": "住所リストの見出しを消して列を揃え、見やすく修正"},
     {"date": "2026-12-25 14:09", "text": "住所リストの並びをLvごとのグループ＋地区名順に変更"},
     {"date": "2026-12-25 14:04", "text": "アプリ・通知リンクで開いた後リロードするとホームに戻るように修正"},
@@ -1346,7 +1347,7 @@ body{margin:0;background:#1b1b1d;color:#f3ecdf;font-family:"Yu Gothic UI","Hirag
 #hexmap{display:block;width:100%;height:100%}
 .hex{fill:#5d4630;stroke:rgba(243,236,223,.5);stroke-width:1.2;cursor:pointer;transition:fill .15s}
 .hex.star{fill:#9a6a1f}
-.hex.facHex{fill:#55402b;cursor:default}
+.hex.facHex{fill:#55402b;cursor:default;pointer-events:none}
 .hex:hover,.hex.hl{fill:#7a5c39}
 .hex.star:hover,.hex.star.hl{fill:#b57f27}
 .hexnum{fill:#f7ecd2;font-size:16px;font-weight:600;text-anchor:middle;pointer-events:none}
@@ -1898,7 +1899,7 @@ function render(){
   const raid=Object.values(s.houses||{}).some(h=>h.raid);
   svg+='<polygon class="hex'+(STAR.has(n)?' star':'')+'" data-n="'+n+'" points="'+hexPoints(cx,cy)+'"/>';
   hexLabels+='<text class="hexnum" x="'+cx+'" y="'+(cy+6)+'">'+n+'</text>';
-  if(raid)hexLabels+='<g transform="translate('+(cx+14)+','+(cy-34)+') scale(.9)">'
+  if(raid)hexLabels+='<g pointer-events="none" transform="translate('+(cx+14)+','+(cy-34)+') scale(.9)">'
    +'<rect x="2" y="9" width="20" height="11" rx="2" fill="#f5c542" stroke="#5a3a00" stroke-width="1.6"/>'
    +'<path d="M2 9a10 7 0 0 1 20 0z" fill="#ffd970" stroke="#5a3a00" stroke-width="1.6"/>'
    +'<rect x="10" y="11" width="4" height="5" fill="#5a3a00"/></g>';
@@ -1914,8 +1915,15 @@ function render(){
 function hl(n,on){
  document.querySelectorAll('.tile[data-n="'+n+'"],#hexmap .hex[data-n="'+n+'"]')
   .forEach(e=>e.classList.toggle('hl',on));
- if(on){const t=document.querySelector('.tile[data-n="'+n+'"]');
-  if(t)t.scrollIntoView({block:'nearest'})}
+ // 一覧の連動スクロールは一覧の中だけに閉じる。scrollIntoViewだと
+ // ページ自体が動いてしまい、タップした六角形がずれてクリックが外れる
+ // （一覧で画面外にある土地＝19など）が開けなくなるため。
+ if(on&&window.matchMedia('(hover:hover)').matches){
+  const list=$('list'),t=document.querySelector('.tile[data-n="'+n+'"]');
+  if(list&&t){const lr=list.getBoundingClientRect(),tr=t.getBoundingClientRect();
+   if(tr.top<lr.top)list.scrollTop-=lr.top-tr.top;
+   else if(tr.bottom>lr.bottom)list.scrollTop+=tr.bottom-lr.bottom;}
+ }
 }
 function openDetail(n){
  cur=n;selPlot=null;
