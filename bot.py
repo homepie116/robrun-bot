@@ -1019,6 +1019,7 @@ CHANGELOG = [
     {"date": "2026-12-25", "text": "アプリから住所リストへ直接登録（Highlandsも登録可能）"},
     {"date": "2026-12-25", "text": "Highlands以外の通知・登録リンクは住所リストを開くように修正"},
     {"date": "2026-12-25", "text": "住所リストは同じ名前だと古い登録を自動で削除（1件だけ残る）"},
+    {"date": "2026-12-25", "text": "アプリ・通知リンクで開いた後リロードするとホームに戻るように修正"},
 ]
 
 _DISCORD_API = "https://discord.com/api"
@@ -1521,6 +1522,8 @@ const esc=s=>String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 function S(n){return DATA.settlements[n]||{name:'',memo:'',houses:{}}}
 function ensureS(n){if(!DATA.settlements[n])DATA.settlements[n]={name:'',memo:'',houses:{}};return DATA.settlements[n]}
 let token=localStorage.getItem('mapSession')||'';
+// アプリ・通知リンクのパラメータ。表示後にURLからは消すが、ログイン誘導のnextには残す
+const initialSearch=location.search;
 let me=null;
 try{me=JSON.parse(localStorage.getItem('mapUser')||'null')}catch(e){}
 function renderAuth(){
@@ -1540,7 +1543,7 @@ function renderAuth(){
    +'<button class="sub" id="histBtn">履歴</button>'
    +'<button class="sub" id="loginBtn">Discordでログイン</button>';
   $('loginBtn').onclick=()=>{
-   location.href='auth/login?next='+encodeURIComponent(location.search||'');
+   location.href='auth/login?next='+encodeURIComponent(initialSearch||'');
   };
  }
  $('histBtn').onclick=openHistory;
@@ -1727,7 +1730,7 @@ async function autoRegisterAddress(prefill){
  if(!(token&&me)){
   showAddrMsg('登録にはDiscordログインが必要だよ。ログイン後に自動で登録するね。',false);
   if(confirm('住所を登録するにはDiscordログインが必要だよ。ログイン画面へ行く？')){
-   location.href='auth/login?next='+encodeURIComponent(location.search||'');
+   location.href='auth/login?next='+encodeURIComponent(initialSearch||'');
   }
   return;
  }
@@ -1774,7 +1777,7 @@ function requireAuth(action){
  if(token&&me&&me.is_banned){alert('BANされているため編集できないよ。');return}
  if(token&&me){action();return}
  if(confirm('編集にはDiscordログインが必要だよ。ログイン画面へ行く？')){
-  location.href='auth/login?next='+encodeURIComponent(location.search||'');
+  location.href='auth/login?next='+encodeURIComponent(initialSearch||'');
  }
 }
 async function checkSession(){
@@ -1983,6 +1986,10 @@ function landChanged(){
 $('dName').addEventListener('change',landChanged);
 $('dMemo').addEventListener('change',landChanged);
 $('search').addEventListener('input',render);
+function stripParams(){
+ // リロードしたらホーム（全体マップ）に戻るよう、URLのパラメータを消す
+ if(location.search||location.hash)history.replaceState(null,'',location.pathname);
+}
 async function init(){
  await checkSession();
  try{const r=await fetch('api/data');DATA=await r.json()}catch(e){}
@@ -1996,6 +2003,7 @@ async function init(){
    ?{district:district||'',settlement:settlement||'',name:name,place:place}:null;
   await openAddresses(prefill);
   if(prefill&&q.get('auto')==='1')await autoRegisterAddress(prefill);
+  stripParams();
   return;
  }
  if(q.get('help')==='1'||q.get('register')==='1'){
@@ -2015,6 +2023,7 @@ async function init(){
    }
    const hlEl=document.querySelector('#addrList .addrRow.hl');
    if(hlEl)hlEl.scrollIntoView({block:'center'});
+   stripParams();
    return;
   }
   if(settlement>=1&&settlement<=51){
@@ -2033,6 +2042,7 @@ async function init(){
    }
   }
  }
+ stripParams();
 }
 init();
 </script></body></html>
