@@ -1314,6 +1314,11 @@ const PLOTS={1:[63.4,31.0],2:[70.4,31.7],3:[60.9,19.1],4:[67.8,19.5],5:[77.0,22.
 25:[85.1,59.4],26:[85.2,67.5],27:[63.4,74.6],28:[68.6,85.9],29:[75.5,83.6],30:[41.5,83.1],
 31:[56.2,29.5]};
 const PLOT_ROT={1:-79,2:85,3:-82,4:-85,5:-64,6:-2,7:-21,8:-90,9:-19,10:-35,11:-6,12:-66,13:-60,14:-70,15:14,16:24,17:69,18:50,19:34,20:11,21:25,22:47,23:20,24:0,25:14,26:1,27:54,28:66,29:50,30:-69,31:-69};
+// 星拠点専用（image-8d1bebd6.pngの実線区画から中心・向きを測定）。
+// 15は通常の18の位置にあり、10は+42°、20も通常と向き・位置が違う。
+const STAR_PLOT_POS={9:[27.0,16.1],10:[17.5,21.2],12:[25.9,27.6],13:[30.3,31.5],
+14:[24.8,41.2],15:[24.1,62.6],16:[13.1,42.6],17:[16.8,52.8],19:[19.5,67.3],20:[15.7,73.1]};
+const STAR_PLOT_ROT={9:-23,10:42,12:-67,13:-61,14:-71,15:51,16:22,17:69,19:36,20:29};
 const CHEST='<svg class="chest" viewBox="0 0 24 24"><rect x="2" y="9" width="20" height="11" rx="2" fill="#f5c542" stroke="#5a3a00" stroke-width="1.6"/><path d="M2 9a10 7 0 0 1 20 0z" fill="#ffd970" stroke="#5a3a00" stroke-width="1.6"/><rect x="10" y="11" width="4" height="5" fill="#5a3a00"/></svg>';
 let DATA={settlements:{}};
 let cur=null,selPlot=null,alertName='',registerInfo=null;
@@ -1503,15 +1508,17 @@ function renderPlots(){
  const wrap=$('plotWrap');
  wrap.querySelectorAll('.plot').forEach(e=>e.remove());
  const s=S(cur);
- const plots=STAR.has(cur)?STAR_PLOTS:Object.keys(PLOTS).map(Number).filter(p=>p!==10);
+ const isStar=STAR.has(cur);
+ const plots=isStar?STAR_PLOTS:Object.keys(PLOTS).map(Number).filter(p=>p!==10);
  for(const p of plots){
-  const[x,y]=PLOTS[p],h=(s.houses||{})[p];
+  const[x,y]=(isStar?STAR_PLOT_POS:PLOTS)[p],h=(s.houses||{})[p];
+  const rot=(isStar?STAR_PLOT_ROT:PLOT_ROT)[p]||0;
   const b=document.createElement('button');
   b.className='plot'+(h?' house':'')+(h&&h.clan?' clan':'')+(p===selPlot?' sel':'')
    +(h&&alertName&&h.resident===alertName?' alert':'');
   b.style.left=x+'%';b.style.top=y+'%';
-  b.style.transform='translate(-50%,-50%) rotate('+(PLOT_ROT[p]||0)+'deg)';
-  b.innerHTML='<span class="pnum" style="transform:rotate('+(-(PLOT_ROT[p]||0))+'deg)">'+p+'</span>'+(h&&h.raid?CHEST:'');
+  b.style.transform='translate(-50%,-50%) rotate('+rot+'deg)';
+  b.innerHTML='<span class="pnum" style="transform:rotate('+(-rot)+'deg)">'+p+'</span>'+(h&&h.raid?CHEST:'');
   b.onclick=()=>plotClick(p);
   wrap.appendChild(b);
  }
