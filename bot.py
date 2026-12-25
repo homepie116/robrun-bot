@@ -1220,9 +1220,9 @@ body{margin:0;background:#1b1b1d;color:#f3ecdf;font-family:"Yu Gothic UI","Hirag
 #dBody{display:flex;gap:14px;align-items:flex-start}
 #plotWrap{position:relative;flex:1.5;min-width:0;max-width:min(760px,calc(97vh - 150px));margin:0 auto}
 #plotWrap img{width:100%;display:block;border-radius:10px}
-.plot{position:absolute;width:7.8%;aspect-ratio:1.55;transform:translate(-50%,-50%);border:1.5px solid #1e7a4f;background:rgba(30,122,79,.10);color:#fff;font-size:clamp(9px,1vw,14px);font-weight:bold;text-shadow:0 1px 2px rgba(0,0,0,.7);cursor:pointer;border-radius:2px;padding:0;display:flex;align-items:center;justify-content:center}
-.plot::before{content:'';position:absolute;left:18%;top:30%;width:22%;height:40%;background:rgba(30,122,79,.55)}
-.plot::after{content:'';position:absolute;right:-1.5px;top:38%;width:3px;height:24%;background:#fff}
+.plot{position:absolute;width:7.8%;aspect-ratio:1.55;transform:translate(-50%,-50%);border:1.5px dashed rgba(255,255,255,.55);background:transparent;color:#fff;font-size:clamp(9px,1vw,14px);font-weight:bold;text-shadow:0 1px 2px rgba(0,0,0,.7);cursor:pointer;border-radius:2px;padding:0;display:flex;align-items:center;justify-content:center}
+.plot.house::before{content:'';position:absolute;left:18%;top:30%;width:22%;height:40%;background:rgba(30,122,79,.55)}
+.plot.house::after{content:'';position:absolute;right:-1.5px;top:38%;width:3px;height:24%;background:#fff}
 .plot.house::before{background:rgba(255,255,255,.35)}
 .plot.house{background:rgba(74,50,32,.94);border:2px solid #e8a33d;color:#fff}
 .plot.clan{background:#1d4e89;border-color:#6db3ff}
