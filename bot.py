@@ -1510,7 +1510,7 @@ function renderPlots(){
    +(h&&alertName&&h.resident===alertName?' alert':'');
   b.style.left=x+'%';b.style.top=y+'%';
   b.style.transform='translate(-50%,-50%) rotate('+(PLOT_ROT[p]||0)+'deg)';
-  b.innerHTML='<span style="transform:rotate('+(-(PLOT_ROT[p]||0))+'deg)">'+p+'</span>'+(h&&h.raid?CHEST:'');
+  b.innerHTML=(h&&h.raid?CHEST:'');
   b.onclick=()=>plotClick(p);
   wrap.appendChild(b);
  }
