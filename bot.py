@@ -1079,11 +1079,19 @@ def _save_map_bans():
     os.replace(tmp, MAP_BANS_PATH)
 
 
-def _map_is_admin(user):
-    if not user:
+# 管理者パスワードのSHA-256ハッシュ（平文はコードに書かない）。
+# 環境変数 MAP_ADMIN_PASSWORD_HASH で上書き可（none で管理者機能を無効化）。
+MAP_ADMIN_PASSWORD_HASH_DEFAULT = "2bd50d3ffd347e7c6a945e849250144b2e72c02c7af88956a43f6e617a162346"
+
+
+def _map_admin_password_ok(password):
+    expected = (_map_env("MAP_ADMIN_PASSWORD_HASH") or MAP_ADMIN_PASSWORD_HASH_DEFAULT).strip().lower()
+    if expected in ("none", "disabled", "off"):
         return False
-    admin = (_map_env("MAP_ADMIN_USERNAME") or "homepie116").strip().lower()
-    return bool(admin) and str(user.get("username") or "").strip().lower() == admin
+    if not expected or not password:
+        return False
+    digest = _hashlib.sha256(str(password).encode("utf-8")).hexdigest()
+    return _secrets.compare_digest(digest, expected)
 
 
 def _map_is_banned(user):
@@ -1094,7 +1102,6 @@ def _map_public_user(user):
     if not user:
         return None
     u = dict(user)
-    u["is_admin"] = _map_is_admin(user)
     u["is_banned"] = _map_is_banned(user)
     return u
 
@@ -1332,6 +1339,7 @@ button.danger{background:#8c1d1d;color:#fff;margin-top:auto}
 </div></div>
 <div id="histModal"><div id="histBox">
  <div style="display:flex;align-items:center"><span style="font-weight:bold;font-size:17px">編集履歴</span><span style="flex:1"></span><button class="sub" id="histClose">閉じる</button></div>
+ <div style="display:flex;gap:6px;margin:8px 0"><input type="password" id="adminPw" placeholder="管理者パスワード" style="flex:1"><button class="sub" id="adminPwBtn">管理者</button></div>
  <div id="histList">読み込み中…</div>
 </div></div>
 <script>
@@ -1405,7 +1413,7 @@ async function openHistory(){
  $('histList').textContent='読み込み中…';
  try{
   const r=await fetch('api/history',{method:'POST',headers:{'Content-Type':'application/json'},
-   body:JSON.stringify({token:token,limit:100})});
+   body:JSON.stringify({token:token,limit:100,admin_password:localStorage.getItem('mapAdminPassword')||''})});
   const j=await r.json();
   const rows=j.history||[];
   const isAdmin=!!j.is_admin;
@@ -1433,19 +1441,22 @@ async function openHistory(){
   document.querySelectorAll('[data-ban]').forEach(b=>b.onclick=async()=>{
    if(!confirm((b.dataset.name||'このユーザー')+' をBANする？マップの編集ができなくなるよ。'))return;
    const rr=await fetch('api/ban',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({token:token,user_id:b.dataset.ban,user_name:b.dataset.name})});
+    body:JSON.stringify({token:token,user_id:b.dataset.ban,user_name:b.dataset.name,admin_password:localStorage.getItem('mapAdminPassword')||''})});
    if(!rr.ok){const jj=await rr.json().catch(()=>({}));alert(jj.error||'BANできなかった。');return}
    openHistory();
   });
   document.querySelectorAll('[data-unban]').forEach(b=>b.onclick=async()=>{
    const rr=await fetch('api/unban',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({token:token,user_id:b.dataset.unban})});
+    body:JSON.stringify({token:token,user_id:b.dataset.unban,admin_password:localStorage.getItem('mapAdminPassword')||''})});
    if(!rr.ok){const jj=await rr.json().catch(()=>({}));alert(jj.error||'解除できなかった。');return}
    openHistory();
   });
  }catch(e){$('histList').textContent='履歴を読み込めなかった。'}
 }
 $('histClose').onclick=()=>{$('histModal').style.display='none'};
+$('adminPw').value=localStorage.getItem('mapAdminPassword')||'';
+$('adminPwBtn').onclick=()=>{localStorage.setItem('mapAdminPassword',$('adminPw').value);openHistory()};
+$('adminPw').addEventListener('keydown',e=>{if(e.key==='Enter')$('adminPwBtn').click()});
 $('histModal').addEventListener('click',e=>{if(e.target===$('histModal'))$('histModal').style.display='none'});
 function requireAuth(action){
  if(token&&me&&me.is_banned){alert('BANされているため編集できないよ。');return}
@@ -1855,7 +1866,7 @@ async def _map_api_history(request):
         except Exception:
             body = {}
     user = _map_session_user(body)
-    is_admin = _map_is_admin(user)
+    is_admin = _map_admin_password_ok(body.get("admin_password"))
     try:
         limit = max(1, min(500, int(body.get("limit") or request.query.get("limit") or 100)))
     except (ValueError, TypeError):
@@ -1888,8 +1899,8 @@ async def _map_api_ban(request):
     user = _map_session_user(body)
     if not user:
         return _map_json({"ok": False, "error": "編集にはDiscordログインが必要だよ。"}, status=401)
-    if not _map_is_admin(user):
-        return _map_json({"ok": False, "error": "管理者だけBANできるよ。"}, status=403)
+    if not _map_admin_password_ok(body.get("admin_password")):
+        return _map_json({"ok": False, "error": "管理者パスワードが違うよ。"}, status=403)
     target_id = str(body.get("user_id") or "").strip()
     target_name = str(body.get("user_name") or "").strip()
     if not target_id:
@@ -1915,8 +1926,8 @@ async def _map_api_unban(request):
     user = _map_session_user(body)
     if not user:
         return _map_json({"ok": False, "error": "編集にはDiscordログインが必要だよ。"}, status=401)
-    if not _map_is_admin(user):
-        return _map_json({"ok": False, "error": "管理者だけBANを解除できるよ。"}, status=403)
+    if not _map_admin_password_ok(body.get("admin_password")):
+        return _map_json({"ok": False, "error": "管理者パスワードが違うよ。"}, status=403)
     target_id = str(body.get("user_id") or "").strip()
     target = MAP_BANS.pop(target_id, None)
     if target is None:
