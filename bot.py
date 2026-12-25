@@ -1503,7 +1503,7 @@ function renderPlots(){
  const wrap=$('plotWrap');
  wrap.querySelectorAll('.plot').forEach(e=>e.remove());
  const s=S(cur);
- const plots=STAR.has(cur)?STAR_PLOTS:Object.keys(PLOTS).map(Number);
+ const plots=STAR.has(cur)?STAR_PLOTS:Object.keys(PLOTS).map(Number).filter(p=>p!==10);
  for(const p of plots){
   const[x,y]=PLOTS[p],h=(s.houses||{})[p];
   const b=document.createElement('button');
