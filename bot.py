@@ -1018,6 +1018,7 @@ CHANGELOG = [
     {"date": "2026-12-25", "text": "住所リスト追加（Lv1/Lv2地区も登録可能）"},
     {"date": "2026-12-25", "text": "アプリから住所リストへ直接登録（Highlandsも登録可能）"},
     {"date": "2026-12-25", "text": "Highlands以外の通知・登録リンクは住所リストを開くように修正"},
+    {"date": "2026-12-25", "text": "住所リストは同じ名前だと古い登録を自動で削除（1件だけ残る）"},
 ]
 
 _DISCORD_API = "https://discord.com/api"
@@ -1095,8 +1096,10 @@ def _save_map_bans():
     os.replace(tmp, MAP_BANS_PATH)
 
 
-# 住所リストの手動登録分。Highlandsは地図データからも自動生成し、
-# 同じ名前・土地No.の手動分がある場合は表示側で手動分を優先する。
+# 住所リストの手動登録分。同じ名前の登録は1件だけ残し、
+# 新しい住所が登録されたら古い方は自動で消す。
+# Highlandsは地図データからも自動生成し、同じ名前の手動分がある場合は
+# 表示側で手動分を優先する。
 ADDRESS_DISTRICTS = ["Highlands", "Rivertown", "Fallrock", "El Peso",
                      "Dustbowl", "Redstone", "Fairfield", "Rustvale", "Loneford", "Cascadas"]
 
@@ -1622,16 +1625,17 @@ const DISTRICT_ORDER=['Highlands','Rivertown','Fallrock','El Peso',
 let ADDRESSES=[],editingAddrId=null,addrHighlight=null;
 function addrRows(){
  const rows=[];
- const manualKeys=new Set(ADDRESSES.map(a=>
-  a.district+'|'+a.settlement+'|'+String(a.name||'').trim().toLowerCase()));
+ const manualNames=new Set(ADDRESSES.map(a=>
+  String(a.name||'').trim().toLowerCase()));
  for(let n=1;n<=51;n++){
   const houses=S(n).houses||{};
   for(const p in houses){
    const h=houses[p];
    if(!h.clan)continue;
    const nm=h.resident||'名前未登録';
-   // 同じ名前・土地No.の手動登録があれば、そちらを優先して重複表示しない
-   if(manualKeys.has('Highlands|'+n+'|'+nm.trim().toLowerCase()))continue;
+   // 同じ名前の手動登録があれば、そちらを優先して重複表示しない
+   // （住所リストは名前ごとに1件だけ）
+   if(manualNames.has(nm.trim().toLowerCase()))continue;
    rows.push({district:'Highlands',settlement:n,
     name:nm,place:h.note||'',manual:false});
   }
@@ -2288,40 +2292,66 @@ async def _map_api_address_save(request):
         return _map_json({"ok": False,
                           "error": "地区・土地No.（1〜51）・住民の名前を確認してね。"}, status=400)
     target_id = str(body.get("id") or "").strip()
+    name_key = entry["name"].strip().lower()
+
+    def _same_name(a):
+        return str(a.get("name") or "").strip().lower() == name_key
+
+    # 同じ名前の登録は1件だけ残す。新しい住所を登録したら古い方は消す
+    # （手動登録・アプリからの自動登録どちらでも同じ）。
+    removed = []
     if target_id:
-        for i, a in enumerate(MAP_ADDRESSES):
+        if not any(a.get("id") == target_id for a in MAP_ADDRESSES):
+            return _map_json({"ok": False, "error": "その住所が見つからなかったよ。"}, status=404)
+        entry["id"] = target_id
+        kept = []
+        for a in MAP_ADDRESSES:
             if a.get("id") == target_id:
-                entry["id"] = target_id
-                MAP_ADDRESSES[i] = entry
-                _save_map_addresses()
-                _map_log(user, "address",
-                         "住所リストを変更: %s（%s No.%d%s）" % (
-                             entry["name"], entry["district"], entry["settlement"],
-                             " / " + entry["place"] if entry["place"] else ""))
-                return _map_json({"ok": True, "address": entry})
-        return _map_json({"ok": False, "error": "その住所が見つからなかったよ。"}, status=404)
-    # 同じ名前＋地区＋土地No.が既にあれば重複させず更新する
-    for i, a in enumerate(MAP_ADDRESSES):
-        if (a.get("district") == entry["district"]
-                and a.get("settlement") == entry["settlement"]
-                and str(a.get("name") or "").strip().lower()
-                == entry["name"].strip().lower()):
-            entry["id"] = a.get("id") or _secrets.token_hex(8)
-            MAP_ADDRESSES[i] = entry
-            _save_map_addresses()
-            _map_log(user, "address",
-                     "住所リストを変更: %s（%s No.%d%s）" % (
-                         entry["name"], entry["district"], entry["settlement"],
-                         " / " + entry["place"] if entry["place"] else ""))
-            return _map_json({"ok": True, "address": entry, "updated": True})
-    entry["id"] = _secrets.token_hex(8)
-    MAP_ADDRESSES.append(entry)
+                kept.append(entry)
+            elif _same_name(a):
+                removed.append(a)
+            else:
+                kept.append(a)
+        MAP_ADDRESSES[:] = kept
+        action = "住所リストを変更"
+        updated = True
+    else:
+        # 同じ名前＋地区＋土地No.が既にあれば重複させず更新する
+        exact = next((a for a in MAP_ADDRESSES
+                      if _same_name(a)
+                      and a.get("district") == entry["district"]
+                      and a.get("settlement") == entry["settlement"]), None)
+        if exact:
+            entry["id"] = exact.get("id") or _secrets.token_hex(8)
+            kept = []
+            for a in MAP_ADDRESSES:
+                if a is exact:
+                    kept.append(entry)
+                elif _same_name(a):
+                    removed.append(a)
+                else:
+                    kept.append(a)
+            MAP_ADDRESSES[:] = kept
+            action = "住所リストを変更"
+            updated = True
+        else:
+            entry["id"] = _secrets.token_hex(8)
+            removed = [a for a in MAP_ADDRESSES if _same_name(a)]
+            MAP_ADDRESSES[:] = [a for a in MAP_ADDRESSES if not _same_name(a)]
+            MAP_ADDRESSES.append(entry)
+            action = "住所リストに登録"
+            updated = False
     _save_map_addresses()
-    _map_log(user, "address",
-             "住所リストに登録: %s（%s No.%d%s）" % (
-                 entry["name"], entry["district"], entry["settlement"],
-                 " / " + entry["place"] if entry["place"] else ""))
-    return _map_json({"ok": True, "address": entry})
+    log_text = "%s: %s（%s No.%d%s）" % (
+        action, entry["name"], entry["district"], entry["settlement"],
+        " / " + entry["place"] if entry["place"] else "")
+    if removed:
+        log_text += "（古い登録を削除: %s）" % "、".join(
+            "%s No.%d" % (a.get("district"), a.get("settlement") or 0)
+            for a in removed)
+    _map_log(user, "address", log_text)
+    return _map_json({"ok": True, "address": entry, "updated": updated,
+                      "removed": len(removed)})
 
 
 async def _map_api_address_delete(request):
