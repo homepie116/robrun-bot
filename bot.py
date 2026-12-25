@@ -1008,20 +1008,21 @@ MAP_ADDRESSES_PATH = os.path.join(BASE, "map_addresses.json")
 
 # 土地マップの更新履歴（機能追加・修正の記録。編集履歴とは別）。
 # 新しいものを先頭に追記する。履歴モーダルの「更新履歴」タブに表示される。
+# date は "YYYY-MM-DD HH:MM" 形式で時刻まで書くこと（今後の追記も同様）。
 CHANGELOG = [
-    {"date": "2026-12-25", "text": "土地マップ公開"},
-    {"date": "2026-12-25", "text": "Discordログインで編集・編集履歴"},
-    {"date": "2026-12-25", "text": "レイド通知クリックで詳細表示・家が赤く点滅"},
-    {"date": "2026-12-25", "text": "区画の向き・配置を実物に合わせて修正"},
-    {"date": "2026-12-25", "text": "未配置区画は点線表示"},
-    {"date": "2026-12-25", "text": "BAN機能（管理者パスワード制）"},
-    {"date": "2026-12-25", "text": "住所リスト追加（Lv1/Lv2地区も登録可能）"},
-    {"date": "2026-12-25", "text": "アプリから住所リストへ直接登録（Highlandsも登録可能）"},
-    {"date": "2026-12-25", "text": "Highlands以外の通知・登録リンクは住所リストを開くように修正"},
-    {"date": "2026-12-25", "text": "住所リストは同じ名前だと古い登録を自動で削除（1件だけ残る）"},
-    {"date": "2026-12-25", "text": "アプリ・通知リンクで開いた後リロードするとホームに戻るように修正"},
-    {"date": "2026-12-25", "text": "住所リストの並びをLvごとのグループ＋地区名順に変更"},
-    {"date": "2026-12-25", "text": "住所リストの見出しを消して列を揃え、見やすく修正"},
+    {"date": "2026-12-25 14:13", "text": "住所リストの見出しを消して列を揃え、見やすく修正"},
+    {"date": "2026-12-25 14:09", "text": "住所リストの並びをLvごとのグループ＋地区名順に変更"},
+    {"date": "2026-12-25 14:04", "text": "アプリ・通知リンクで開いた後リロードするとホームに戻るように修正"},
+    {"date": "2026-12-25 14:02", "text": "住所リストは同じ名前だと古い登録を自動で削除（1件だけ残る）"},
+    {"date": "2026-12-25 13:56", "text": "Highlands以外の通知・登録リンクは住所リストを開くように修正"},
+    {"date": "2026-12-25 13:53", "text": "アプリから住所リストへ直接登録（Highlandsも登録可能）"},
+    {"date": "2026-12-25 13:49", "text": "住所リスト追加（Lv1/Lv2地区も登録可能）"},
+    {"date": "2026-12-25 13:41", "text": "BAN機能（管理者パスワード制）"},
+    {"date": "2026-12-25 13:37", "text": "未配置区画は点線表示"},
+    {"date": "2026-12-25 13:35", "text": "区画の向き・配置を実物に合わせて修正"},
+    {"date": "2026-12-25 13:23", "text": "レイド通知クリックで詳細表示・家が赤く点滅"},
+    {"date": "2026-12-25 13:10", "text": "Discordログインで編集・編集履歴"},
+    {"date": "2026-12-25 12:18", "text": "土地マップ公開"},
 ]
 
 _DISCORD_API = "https://discord.com/api"
@@ -1388,6 +1389,7 @@ button.danger{background:#8c1d1d;color:#fff;margin-top:auto}
 .clDate{font-weight:bold;color:#e8a33d;margin:12px 0 2px}
 .clDate:first-child{margin-top:0}
 .clRow{border-bottom:1px solid #4a3517;padding:7px 2px;word-break:break-word}
+.clTime{color:#c9a86a;font-variant-numeric:tabular-nums;margin-right:2px}
 .histRow{border-bottom:1px solid #4a3517;padding:7px 2px;word-break:break-word}
 .histRow .ht{color:#c9b995;font-size:12px}
 .histRow .hu{color:#6db3ff;font-weight:bold}
@@ -1556,8 +1558,9 @@ let histTab='edit';
 function renderChangelog(){
  let html='',lastDate='';
  (CHANGELOG||[]).forEach(e=>{
-  if(e.date!==lastDate){html+='<div class="clDate">'+esc(e.date)+'</div>';lastDate=e.date}
-  html+='<div class="clRow">・'+esc(e.text)+'</div>';
+  const parts=String(e.date||'').split(' '),day=parts[0]||'',time=parts[1]||'';
+  if(day!==lastDate){html+='<div class="clDate">'+esc(day)+'</div>';lastDate=day}
+  html+='<div class="clRow">'+(time?'<span class="clTime">'+esc(time)+'</span> ':'・')+esc(e.text)+'</div>';
  });
  $('changelogList').innerHTML=html||'まだ更新履歴が無いよ。';
 }
