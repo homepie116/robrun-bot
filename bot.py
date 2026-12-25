@@ -1021,6 +1021,7 @@ CHANGELOG = [
     {"date": "2026-12-25", "text": "住所リストは同じ名前だと古い登録を自動で削除（1件だけ残る）"},
     {"date": "2026-12-25", "text": "アプリ・通知リンクで開いた後リロードするとホームに戻るように修正"},
     {"date": "2026-12-25", "text": "住所リストの並びをLvごとのグループ＋地区名順に変更"},
+    {"date": "2026-12-25", "text": "住所リストの見出しを消して列を揃え、見やすく修正"},
 ]
 
 _DISCORD_API = "https://discord.com/api"
@@ -1399,16 +1400,17 @@ button.danger{background:#8c1d1d;color:#fff;margin-top:auto}
 #addrModal{position:fixed;inset:0;background:rgba(0,0,0,.75);display:none;align-items:center;justify-content:center;z-index:20}
 #addrBox{background:#241a10;border:1px solid #4a3517;border-radius:14px;padding:16px;width:min(720px,95vw);max-height:90vh;display:flex;flex-direction:column;gap:10px}
 #addrList{overflow-y:auto;font-size:14px;line-height:1.5;min-height:60px}
-.addrHead{font-weight:bold;color:#e8a33d;margin:12px 0 2px}
-.addrHead:first-child{margin-top:0}
-.addrRow{display:flex;align-items:center;gap:8px;border-bottom:1px solid #4a3517;padding:7px 2px;word-break:break-word}
+.addrSep{border-top:1px solid rgba(232,163,61,.35);margin:10px 0 2px}
+.addrRow{display:grid;grid-template-columns:170px 150px 1fr auto;align-items:center;column-gap:12px;border-bottom:1px solid #4a3517;padding:7px 2px;word-break:break-word}
 .addrRow.clickable{cursor:pointer}
 .addrRow.clickable:hover{background:rgba(232,163,61,.08)}
 .addrRow.hl{background:rgba(255,60,60,.22);outline:1px solid #ff5a5a;border-radius:6px}
-.addrRow .an{color:#6db3ff;font-weight:bold}
-.addrRow .ap{color:#c9b995;font-size:12px}
-.addrRow .sp{flex:1}
+.addrRow .an{color:#6db3ff;font-weight:bold;min-width:0}
+.addrRow .aa{white-space:nowrap}
+.addrRow .ap{color:#c9b995;font-size:12px;min-width:0}
+.addrRow .abtns{display:flex;gap:6px;justify-content:flex-end;min-width:112px}
 .addrRow button{padding:2px 10px;font-size:12px;border-radius:999px}
+@media(max-width:560px){.addrRow{grid-template-columns:110px 125px 1fr auto;column-gap:8px}.addrRow .abtns{min-width:0}}
 #addrForm{border-top:1px solid #4a3517;padding-top:10px;display:flex;flex-direction:column;gap:8px}
 #addrForm .row2{display:grid;grid-template-columns:1fr 110px;gap:8px}
 #addrForm .row3{display:grid;grid-template-columns:1fr 1fr;gap:8px}
@@ -1661,19 +1663,19 @@ function renderAddresses(){
   const hay=(r.name+' '+r.district+' '+r.settlement+' '+r.place).toLowerCase();
   if(q&&!hay.includes(q))continue;
   const level=DISTRICT_LEVEL[r.district]||0;
-  if(level!==lastLevel){html+='<div class="addrHead">Lv'+level+'</div>';lastLevel=level}
+  if(level!==lastLevel){if(lastLevel!==null)html+='<div class="addrSep"></div>';lastLevel=level}
   const clickable=r.district==='Highlands';
   const hl=addrHighlight&&r.district===addrHighlight.district&&r.settlement===addrHighlight.settlement
    &&(!addrHighlight.name||String(r.name).trim().toLowerCase()===addrHighlight.name.trim().toLowerCase());
   html+='<div class="addrRow'+(clickable?' clickable':'')+(hl?' hl':'')+'"'
    +(clickable?' data-land="'+r.settlement+'" data-resident="'+esc(r.name)+'"':'')+'>'
    +'<span class="an">'+esc(r.name)+'</span>'
-   +'<span>'+esc(r.district)+' No.'+r.settlement+'</span>'
-   +(r.place?'<span class="ap">'+esc(r.place)+'</span>':'')
-   +'<span class="sp"></span>'
+   +'<span class="aa">'+esc(r.district)+' No.'+r.settlement+'</span>'
+   +'<span class="ap">'+esc(r.place||'')+'</span>'
+   +'<span class="abtns">'
    +(r.manual?'<button class="sub" data-addredit="'+esc(r.id)+'">編集</button>'
      +'<button class="sub" data-addrdelete="'+esc(r.id)+'">削除</button>':'')
-   +'</div>';
+   +'</span></div>';
  }
  $('addrList').innerHTML=html||'まだ登録が無いよ。';
  document.querySelectorAll('#addrList .addrRow.clickable').forEach(el=>{
