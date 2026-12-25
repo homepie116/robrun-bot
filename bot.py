@@ -1003,6 +1003,7 @@ MAP_DATA_PATH = os.path.join(BASE, "map_data.json")
 MAP_BG_PATH = os.path.join(BASE, "map-bg.png")
 MAP_LOG_PATH = os.path.join(BASE, "map_log.jsonl")
 MAP_SESSIONS_PATH = os.path.join(BASE, "map_sessions.json")
+MAP_BANS_PATH = os.path.join(BASE, "map_bans.json")
 _DISCORD_API = "https://discord.com/api"
 _oauth_states = {}
 
@@ -1052,6 +1053,50 @@ def _save_map_sessions():
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(MAP_SESSIONS, f, ensure_ascii=False)
     os.replace(tmp, MAP_SESSIONS_PATH)
+
+
+def _load_map_bans():
+    if os.path.exists(MAP_BANS_PATH):
+        try:
+            with open(MAP_BANS_PATH, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            if isinstance(d, dict):
+                return d
+            if isinstance(d, list):
+                return {str(b.get("id")): b for b in d if isinstance(b, dict) and b.get("id")}
+        except Exception:
+            pass
+    return {}
+
+
+MAP_BANS = _load_map_bans()
+
+
+def _save_map_bans():
+    tmp = MAP_BANS_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(MAP_BANS, f, ensure_ascii=False)
+    os.replace(tmp, MAP_BANS_PATH)
+
+
+def _map_is_admin(user):
+    if not user:
+        return False
+    admin = (_map_env("MAP_ADMIN_USERNAME") or "homepie116").strip().lower()
+    return bool(admin) and str(user.get("username") or "").strip().lower() == admin
+
+
+def _map_is_banned(user):
+    return bool(user) and str(user.get("id") or "") in MAP_BANS
+
+
+def _map_public_user(user):
+    if not user:
+        return None
+    u = dict(user)
+    u["is_admin"] = _map_is_admin(user)
+    u["is_banned"] = _map_is_banned(user)
+    return u
 
 
 def _map_log(user, action, summary):
@@ -1248,6 +1293,12 @@ button.danger{background:#8c1d1d;color:#fff;margin-top:auto}
 .histRow{border-bottom:1px solid #4a3517;padding:7px 2px;word-break:break-word}
 .histRow .ht{color:#c9b995;font-size:12px}
 .histRow .hu{color:#6db3ff;font-weight:bold}
+.banBtn,.unbanBtn{padding:2px 10px;font-size:12px;border-radius:999px;margin-left:8px;vertical-align:middle}
+.banBtn{background:#8c1d1d;color:#fff}
+.unbanBtn{background:transparent;color:#d8c9a8;border:1px solid #6b5a40}
+.banTag{color:#ff8a8a;font-size:12px;margin-left:8px}
+#banList{border:1px solid #8c1d1d;border-radius:10px;padding:8px 10px;margin-bottom:10px}
+#banList .bt{font-weight:bold;color:#ff8a8a;margin-bottom:4px}
 @media(max-width:900px){#wrap{grid-template-columns:1fr;height:auto}#list{grid-template-columns:repeat(3,minmax(0,1fr));max-height:50vh}#right{height:72vh}#dBody{flex-direction:column}#plotWrap{width:100%;max-width:100%}#dSide{width:100%;min-width:0}}
 </style></head><body>
 <div id="banner"></div>
@@ -1353,18 +1404,51 @@ async function openHistory(){
  $('histModal').style.display='flex';
  $('histList').textContent='読み込み中…';
  try{
-  const r=await fetch('api/history?limit=100');
+  const r=await fetch('api/history',{method:'POST',headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({token:token,limit:100})});
   const j=await r.json();
   const rows=j.history||[];
-  $('histList').innerHTML=rows.length?rows.map(e=>
-   '<div class="histRow"><span class="ht">'+esc((e.time||'').replace('T',' ').slice(0,16))+'</span> '
-   +'<span class="hu">'+esc(e.user_name||'')+'</span> '+esc(e.summary||'')+'</div>').join('')
-   :'まだ履歴が無いよ。';
+  const isAdmin=!!j.is_admin;
+  const bans=j.bans||[];
+  const bannedIds=new Set(bans.map(b=>String(b.id)));
+  let html='';
+  if(isAdmin){
+   html+='<div id="banList"><div class="bt">BAN中</div>'
+    +(bans.length?bans.map(b=>'<div class="histRow"><span class="hu">'+esc(b.name||b.id)+'</span>'
+      +'<button class="unbanBtn" data-unban="'+esc(b.id)+'">解除</button></div>').join('')
+      :'BAN中のユーザーはいないよ。')
+    +'</div>';
+  }
+  html+=rows.length?rows.map(e=>{
+   let btn='';
+   if(isAdmin&&e.user_id){
+    if(bannedIds.has(String(e.user_id)))btn='<span class="banTag">BAN中</span>';
+    else if(!me||String(e.user_id)!==String(me.id))
+     btn='<button class="banBtn" data-ban="'+esc(e.user_id)+'" data-name="'+esc(e.user_name||'')+'">BAN</button>';
+   }
+   return '<div class="histRow"><span class="ht">'+esc((e.time||'').replace('T',' ').slice(0,16))+'</span> '
+    +'<span class="hu">'+esc(e.user_name||'')+'</span> '+esc(e.summary||'')+btn+'</div>';
+  }).join(''):'まだ履歴が無いよ。';
+  $('histList').innerHTML=html;
+  document.querySelectorAll('[data-ban]').forEach(b=>b.onclick=async()=>{
+   if(!confirm((b.dataset.name||'このユーザー')+' をBANする？マップの編集ができなくなるよ。'))return;
+   const rr=await fetch('api/ban',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({token:token,user_id:b.dataset.ban,user_name:b.dataset.name})});
+   if(!rr.ok){const jj=await rr.json().catch(()=>({}));alert(jj.error||'BANできなかった。');return}
+   openHistory();
+  });
+  document.querySelectorAll('[data-unban]').forEach(b=>b.onclick=async()=>{
+   const rr=await fetch('api/unban',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({token:token,user_id:b.dataset.unban})});
+   if(!rr.ok){const jj=await rr.json().catch(()=>({}));alert(jj.error||'解除できなかった。');return}
+   openHistory();
+  });
  }catch(e){$('histList').textContent='履歴を読み込めなかった。'}
 }
 $('histClose').onclick=()=>{$('histModal').style.display='none'};
 $('histModal').addEventListener('click',e=>{if(e.target===$('histModal'))$('histModal').style.display='none'});
 function requireAuth(action){
+ if(token&&me&&me.is_banned){alert('BANされているため編集できないよ。');return}
  if(token&&me){action();return}
  if(confirm('編集にはDiscordログインが必要だよ。ログイン画面へ行く？')){
   location.href='auth/login?next='+encodeURIComponent(location.search||'');
@@ -1397,6 +1481,9 @@ function save(){
   if(r.status===401){token='';me=null;localStorage.removeItem('mapSession');
    localStorage.removeItem('mapUser');renderAuth();
    alert('ログインが切れてるよ。もう一度Discordでログインしてね。');}
+  else if(r.status===403){const j=await r.json().catch(()=>({}));
+   if(me)me.is_banned=true;
+   alert(j.error||'BANされているため編集できないよ。');}
  },250);
 }
 // 正六角形（pointy-top）: 半径r=48、幅=√3×r、高さ=2r。
@@ -1439,6 +1526,7 @@ function render(){
   if(!confirm('全部リセットする？土地の名前・メモ・家が全部消えて、元に戻せないよ。'))return;
   const r=await fetch('api/reset',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:token})});
   if(r.ok){DATA={settlements:{}};$('search').value='';closeDetail();render()}
+  else{const j=await r.json().catch(()=>({}));alert(j.error||'リセットできなかった。')}
  });
  let html='';
  for(let n=1;n<=51;n++){
@@ -1744,7 +1832,7 @@ async def _map_api_session(request):
     user = _map_session_user(body)
     if not user:
         return _map_json({"ok": False}, status=401)
-    return _map_json({"ok": True, "user": user})
+    return _map_json({"ok": True, "user": _map_public_user(user)})
 
 
 async def _map_api_logout(request):
@@ -1760,9 +1848,17 @@ async def _map_api_logout(request):
 
 
 async def _map_api_history(request):
+    body = {}
+    if request.method == "POST":
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+    user = _map_session_user(body)
+    is_admin = _map_is_admin(user)
     try:
-        limit = max(1, min(500, int(request.query.get("limit") or 100)))
-    except ValueError:
+        limit = max(1, min(500, int(body.get("limit") or request.query.get("limit") or 100)))
+    except (ValueError, TypeError):
         limit = 100
     rows = []
     if os.path.exists(MAP_LOG_PATH):
@@ -1777,7 +1873,58 @@ async def _map_api_history(request):
         except Exception:
             traceback.print_exc()
     rows.reverse()
-    return _map_json({"ok": True, "history": rows})
+    bans = []
+    if is_admin:
+        bans = [{"id": str(b.get("id") or k), "name": b.get("name") or ""}
+                for k, b in MAP_BANS.items() if isinstance(b, dict)]
+    return _map_json({"ok": True, "history": rows, "is_admin": is_admin, "bans": bans})
+
+
+async def _map_api_ban(request):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    user = _map_session_user(body)
+    if not user:
+        return _map_json({"ok": False, "error": "編集にはDiscordログインが必要だよ。"}, status=401)
+    if not _map_is_admin(user):
+        return _map_json({"ok": False, "error": "管理者だけBANできるよ。"}, status=403)
+    target_id = str(body.get("user_id") or "").strip()
+    target_name = str(body.get("user_name") or "").strip()
+    if not target_id:
+        return _map_json({"ok": False, "error": "BANするユーザーが指定されていないよ。"}, status=400)
+    if target_id == str(user.get("id") or ""):
+        return _map_json({"ok": False, "error": "自分はBANできないよ。"}, status=400)
+    MAP_BANS[target_id] = {
+        "id": target_id,
+        "name": target_name,
+        "banned_at": datetime.now(JST).isoformat(timespec="seconds"),
+        "banned_by": user.get("username") or "",
+    }
+    _save_map_bans()
+    _map_log(user, "ban", "%s をBAN" % (target_name or target_id))
+    return _map_json({"ok": True})
+
+
+async def _map_api_unban(request):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    user = _map_session_user(body)
+    if not user:
+        return _map_json({"ok": False, "error": "編集にはDiscordログインが必要だよ。"}, status=401)
+    if not _map_is_admin(user):
+        return _map_json({"ok": False, "error": "管理者だけBANを解除できるよ。"}, status=403)
+    target_id = str(body.get("user_id") or "").strip()
+    target = MAP_BANS.pop(target_id, None)
+    if target is None:
+        return _map_json({"ok": False, "error": "そのユーザーはBANされていないよ。"}, status=404)
+    _save_map_bans()
+    name = target.get("name") if isinstance(target, dict) else ""
+    _map_log(user, "unban", "%s のBANを解除" % (name or target_id))
+    return _map_json({"ok": True})
 
 
 async def _map_api_save(request):
@@ -1789,6 +1936,8 @@ async def _map_api_save(request):
     user = _map_session_user(body)
     if not user:
         return _map_json({"ok": False, "error": "編集にはDiscordログインが必要だよ。"}, status=401)
+    if _map_is_banned(user):
+        return _map_json({"ok": False, "error": "BANされているため編集できないよ。"}, status=403)
     new_data = _sanitize_map_data(body.get("data"))
     summary = _map_diff_summary(MAP_DATA, new_data)
     MAP_DATA = new_data
@@ -1806,6 +1955,8 @@ async def _map_api_reset(request):
     user = _map_session_user(body)
     if not user:
         return _map_json({"ok": False, "error": "編集にはDiscordログインが必要だよ。"}, status=401)
+    if _map_is_banned(user):
+        return _map_json({"ok": False, "error": "BANされているため編集できないよ。"}, status=403)
     MAP_DATA = {"settlements": {}}
     _save_map_data()
     _map_log(user, "reset", "全部リセット")
@@ -1830,8 +1981,12 @@ async def start_map_server():
         app.router.add_get("/auth/login", _map_auth_login)
         app.router.add_get("/auth/callback", _map_auth_callback)
         app.router.add_post("/api/session", _map_api_session)
+        app.router.add_post("/api/me", _map_api_session)
         app.router.add_post("/api/logout", _map_api_logout)
         app.router.add_get("/api/history", _map_api_history)
+        app.router.add_post("/api/history", _map_api_history)
+        app.router.add_post("/api/ban", _map_api_ban)
+        app.router.add_post("/api/unban", _map_api_unban)
         app.router.add_post("/api/save", _map_api_save)
         app.router.add_post("/api/reset", _map_api_reset)
         port = int(os.environ.get("PORT") or 9217)
