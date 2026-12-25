@@ -1010,6 +1010,7 @@ MAP_ADDRESSES_PATH = os.path.join(BASE, "map_addresses.json")
 # 新しいものを先頭に追記する。履歴モーダルの「更新履歴」タブに表示される。
 # date は "YYYY-MM-DD HH:MM" 形式で時刻まで書くこと（今後の追記も同様）。
 CHANGELOG = [
+    {"date": "2026-12-25 22:50", "text": "家に「日本人」チェック追加（日の丸マーク表示）"},
     {"date": "2026-12-25 21:37", "text": "家に「レイド済み」チェック追加（ドクロマーク表示）"},
     {"date": "2026-12-25 21:35", "text": "マップの六角形をタップしても詳細が開かないことがある問題を修正"},
     {"date": "2026-12-25 14:13", "text": "住所リストの見出しを消して列を揃え、見やすく修正"},
@@ -1220,6 +1221,8 @@ def _house_desc(h):
         bits.append("レイド候補")
     if h.get("raided"):
         bits.append("レイド済み")
+    if h.get("japanese"):
+        bits.append("日本人")
     if h.get("note"):
         bits.append("メモ:" + h["note"][:40])
     return "（" + "、".join(bits) + "）" if bits else ""
@@ -1304,6 +1307,7 @@ def _sanitize_map_data(raw):
                 houses[str(plot)] = {
                     "raid": bool(hv.get("raid")),
                     "raided": bool(hv.get("raided")),
+                    "japanese": bool(hv.get("japanese")),
                     "clan": bool(hv.get("clan")),
                     "resident": str(hv.get("resident") or "")[:60],
                     "note": str(hv.get("note") or "")[:500],
@@ -1343,6 +1347,7 @@ body{margin:0;background:#1b1b1d;color:#f3ecdf;font-family:"Yu Gothic UI","Hirag
 .chest{position:absolute;top:6px;right:7px;width:19px;height:19px;filter:drop-shadow(0 0 3px rgba(0,0,0,.8))}
 .skull{position:absolute;top:6px;right:7px;width:19px;height:19px;filter:drop-shadow(0 0 3px rgba(0,0,0,.8));pointer-events:none}
 .tile .chest.shift{right:30px}
+.japan{position:absolute;bottom:6px;right:7px;width:19px;height:19px;filter:drop-shadow(0 0 3px rgba(0,0,0,.8));pointer-events:none}
 #right{position:relative;min-width:0;min-height:0;background-color:#2a1c0d;background-image:radial-gradient(rgba(255,220,170,.13) 1px,transparent 1.5px);background-size:22px 22px;border:1px solid #4a3517;border-radius:14px;overflow:hidden}
 #mapTitle{position:absolute;top:16px;left:20px;font-size:14px;letter-spacing:.35em;color:#d8c9a8;font-weight:bold;z-index:2;pointer-events:none}
 #compass{position:absolute;top:12px;right:16px;z-index:2;pointer-events:none;text-align:center;color:#d8c9a8}
@@ -1374,6 +1379,7 @@ body{margin:0;background:#1b1b1d;color:#f3ecdf;font-family:"Yu Gothic UI","Hirag
 .plot.sel{outline:3px solid #fff}
 .plot .chest{width:14px;height:14px;top:-7px;right:-7px}
 .plot .skull{width:14px;height:14px;top:-7px;left:-7px;right:auto}
+.plot .japan{width:14px;height:14px;bottom:-7px;right:-7px;top:auto}
 .plot .pnum{opacity:.45;font-size:clamp(8px,.8vw,11px);font-weight:normal;pointer-events:none}
 @keyframes blink{0%,100%{background:#c02626;box-shadow:0 0 0 0 rgba(255,60,60,.8)}50%{background:#ff5555;box-shadow:0 0 0 14px rgba(255,60,60,0)}}
 .plot.alert{animation:blink .8s infinite;border-color:#fff;color:#fff;z-index:2}
@@ -1449,7 +1455,8 @@ button.danger{background:#8c1d1d;color:#fff;margin-top:auto}
    <div id="houseEdit" style="display:none;flex-direction:column;gap:8px">
     <div class="chk"><label><input type="checkbox" id="hRaid"> レイド候補</label>
     <label><input type="checkbox" id="hRaided"> レイド済み</label>
-    <label><input type="checkbox" id="hClan"> クランメンバー</label></div>
+    <label><input type="checkbox" id="hClan"> クランメンバー</label>
+    <label><input type="checkbox" id="hJapanese"> 日本人</label></div>
     <label>住民の名前<input type="text" id="hResident"></label>
     <label>この区画のメモ<textarea id="hNote" style="min-height:60px"></textarea></label>
     <button class="danger" id="hDelete">家を消す</button>
@@ -1531,6 +1538,8 @@ const STAR_PLOT_ROT={9:-23,10:42,12:-67,13:-61,14:-71,15:51,16:22,17:69,19:36,20
 const CHEST='<svg class="chest" viewBox="0 0 24 24"><rect x="2" y="9" width="20" height="11" rx="2" fill="#f5c542" stroke="#5a3a00" stroke-width="1.6"/><path d="M2 9a10 7 0 0 1 20 0z" fill="#ffd970" stroke="#5a3a00" stroke-width="1.6"/><rect x="10" y="11" width="4" height="5" fill="#5a3a00"/></svg>';
 const SKULL_INNER='<path d="M12 2a8 8 0 0 0-8 8c0 3 1.6 5 4 6v3h8v-3c2.4-1 4-3 4-6a8 8 0 0 0-8-8z" fill="#f3ecdf" stroke="#333" stroke-width="1.2"/><circle cx="8.5" cy="11" r="2" fill="#222"/><circle cx="15.5" cy="11" r="2" fill="#222"/><path d="M12 13l-1.2 2.4h2.4z" fill="#222"/><path d="M9.5 19v2M12 19v2M14.5 19v2" stroke="#333" stroke-width="1.2"/>';
 const SKULL='<svg class="skull" viewBox="0 0 24 24">'+SKULL_INNER+'</svg>';
+const JAPAN_INNER='<circle cx="12" cy="12" r="10" fill="#fff" stroke="#888" stroke-width="1.2"/><circle cx="12" cy="12" r="4.5" fill="#d32f2f"/>';
+const JAPAN='<svg class="japan" viewBox="0 0 24 24">'+JAPAN_INNER+'</svg>';
 let DATA={settlements:{}};
 let cur=null,selPlot=null,alertName='',registerInfo=null;
 const $=id=>document.getElementById(id);
@@ -1882,12 +1891,13 @@ function render(){
   const residents=houses.filter(h=>h.resident).map(h=>h.resident);
   const raid=houses.some(h=>h.raid);
   const raided=houses.some(h=>h.raided);
-  const hay=(n+' '+(s.name||'')+' '+(s.memo||'')+' '+residents.join(' ')+(raid?' レイド候補':'')+(raided?' レイド済み':'')).toLowerCase();
+  const japanese=houses.some(h=>h.japanese);
+  const hay=(n+' '+(s.name||'')+' '+(s.memo||'')+' '+residents.join(' ')+(raid?' レイド候補':'')+(raided?' レイド済み':'')+(japanese?' 日本人':'')).toLowerCase();
   if(q&&q!=='reset-all'&&!hay.includes(q))continue;
   const body=s.memo?'<div class="memo">'+esc(s.memo)+'</div>'
    :(residents.length?'<div class="res">'+esc(residents.join('\n'))+'</div>':'');
   html+='<div class="tile" data-n="'+n+'"><div class="num">'+n+(s.name?' '+esc(s.name):'')+'</div>'
-   +body+(raid?(raided?CHEST.replace('class="chest"','class="chest shift"'):CHEST):'')+(raided?SKULL:'')+'</div>';
+   +body+(raid?(raided?CHEST.replace('class="chest"','class="chest shift"'):CHEST):'')+(raided?SKULL:'')+(japanese?JAPAN:'')+'</div>';
  }
  $('list').innerHTML=html;
  document.querySelectorAll('.tile').forEach(t=>{
@@ -1909,6 +1919,7 @@ function render(){
   const[col,row]=POS[n],cx=hexX(col),cy=hexY(row),s=S(n);
   const raid=Object.values(s.houses||{}).some(h=>h.raid);
   const raided=Object.values(s.houses||{}).some(h=>h.raided);
+  const japanese=Object.values(s.houses||{}).some(h=>h.japanese);
   svg+='<polygon class="hex'+(STAR.has(n)?' star':'')+'" data-n="'+n+'" points="'+hexPoints(cx,cy)+'"/>';
   hexLabels+='<text class="hexnum" x="'+cx+'" y="'+(cy+6)+'">'+n+'</text>';
   if(raid)hexLabels+='<g pointer-events="none" transform="translate('+(cx+14)+','+(cy-34)+') scale(.9)">'
@@ -1916,6 +1927,7 @@ function render(){
    +'<path d="M2 9a10 7 0 0 1 20 0z" fill="#ffd970" stroke="#5a3a00" stroke-width="1.6"/>'
    +'<rect x="10" y="11" width="4" height="5" fill="#5a3a00"/></g>';
   if(raided)hexLabels+='<g pointer-events="none" transform="translate('+(cx-38)+','+(cy-34)+') scale(.9)">'+SKULL_INNER+'</g>';
+  if(japanese)hexLabels+='<g pointer-events="none" transform="translate('+(cx-11)+','+(cy+24)+') scale(.9)">'+JAPAN_INNER+'</g>';
  }
  svg+=hexLabels;
  $('hexmap').innerHTML=svg;
@@ -1964,7 +1976,7 @@ function renderPlots(){
    +(h&&alertName&&h.resident===alertName?' alert':'');
   b.style.left=x+'%';b.style.top=y+'%';
   b.style.transform='translate(-50%,-50%) rotate('+rot+'deg)';
-  b.innerHTML='<span class="pnum" style="transform:rotate('+(-rot)+'deg)">'+p+'</span>'+(h&&h.raid?CHEST:'')+(h&&h.raided?SKULL:'');
+  b.innerHTML='<span class="pnum" style="transform:rotate('+(-rot)+'deg)">'+p+'</span>'+(h&&h.raid?CHEST:'')+(h&&h.raided?SKULL:'')+(h&&h.japanese?JAPAN:'');
   b.onclick=()=>plotClick(p);
   wrap.appendChild(b);
  }
@@ -1974,7 +1986,7 @@ function plotClick(p){
  if(h){selPlot=p;renderPlots();renderHouseEdit();return}
  requireAuth(()=>{
   const st=ensureS(cur);
-  st.houses[p]={raid:false,raided:false,clan:!!registerInfo,
+  st.houses[p]={raid:false,raided:false,japanese:false,clan:!!registerInfo,
    resident:registerInfo?registerInfo.name:'',
    note:registerInfo&&registerInfo.place?registerInfo.place:''};
   selPlot=p;
@@ -1987,18 +1999,18 @@ function renderHouseEdit(){
  const s=S(cur),h=selPlot?(s.houses||{})[selPlot]:null;
  $('houseEdit').style.display=h?'flex':'none';
  if(!h)return;
- $('hRaid').checked=!!h.raid;$('hRaided').checked=!!h.raided;$('hClan').checked=!!h.clan;
+ $('hRaid').checked=!!h.raid;$('hRaided').checked=!!h.raided;$('hClan').checked=!!h.clan;$('hJapanese').checked=!!h.japanese;
  $('hResident').value=h.resident||'';$('hNote').value=h.note||'';
 }
 function houseChanged(){
  const h=(S(cur).houses||{})[selPlot];if(!h)return;
  requireAuth(()=>{
-  h.raid=$('hRaid').checked;h.raided=$('hRaided').checked;h.clan=$('hClan').checked;
+  h.raid=$('hRaid').checked;h.raided=$('hRaided').checked;h.clan=$('hClan').checked;h.japanese=$('hJapanese').checked;
   h.resident=$('hResident').value.trim();h.note=$('hNote').value;
   save();render();renderPlots();
  });
 }
-['hRaid','hRaided','hClan','hResident','hNote'].forEach(id=>$(id).addEventListener('change',houseChanged));
+['hRaid','hRaided','hClan','hJapanese','hResident','hNote'].forEach(id=>$(id).addEventListener('change',houseChanged));
 $('hDelete').onclick=()=>{
  const h=(S(cur).houses||{})[selPlot];if(!h)return;
  requireAuth(()=>{
