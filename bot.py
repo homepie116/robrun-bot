@@ -1220,8 +1220,11 @@ body{margin:0;background:#1b1b1d;color:#f3ecdf;font-family:"Yu Gothic UI","Hirag
 #dBody{display:flex;gap:14px;align-items:flex-start}
 #plotWrap{position:relative;flex:1.5;min-width:0;max-width:min(760px,calc(97vh - 150px));margin:0 auto}
 #plotWrap img{width:100%;display:block;border-radius:10px}
-.plot{position:absolute;width:5.6%;aspect-ratio:.8;transform:translate(-50%,-50%);border:1.5px dashed rgba(255,255,255,.55);background:rgba(255,255,255,.08);color:rgba(255,255,255,.85);font-size:clamp(10px,1.15vw,16px);cursor:pointer;border-radius:3px;padding:0;display:flex;align-items:center;justify-content:center}
-.plot.house{background:#4a3220;border:2px solid #e8a33d;color:#fff;font-weight:bold}
+.plot{position:absolute;width:7.8%;aspect-ratio:1.55;transform:translate(-50%,-50%);border:1.5px solid #1e7a4f;background:rgba(30,122,79,.10);color:#fff;font-size:clamp(9px,1vw,14px);font-weight:bold;text-shadow:0 1px 2px rgba(0,0,0,.7);cursor:pointer;border-radius:2px;padding:0;display:flex;align-items:center;justify-content:center}
+.plot::before{content:'';position:absolute;left:18%;top:30%;width:22%;height:40%;background:rgba(30,122,79,.55)}
+.plot::after{content:'';position:absolute;right:-1.5px;top:38%;width:3px;height:24%;background:#fff}
+.plot.house::before{background:rgba(255,255,255,.35)}
+.plot.house{background:rgba(74,50,32,.94);border:2px solid #e8a33d;color:#fff}
 .plot.clan{background:#1d4e89;border-color:#6db3ff}
 .plot.sel{outline:3px solid #fff}
 .plot .chest{width:14px;height:14px;top:-7px;right:-7px}
@@ -1309,9 +1312,7 @@ const PLOTS={1:[63.4,31.0],2:[70.4,31.7],3:[60.9,19.1],4:[67.8,19.5],5:[77.0,22.
 19:[20.1,68.6],20:[16.7,74.6],21:[28.4,78.7],22:[33.4,72.5],23:[75.9,56.5],24:[74.9,64.6],
 25:[85.1,59.4],26:[85.2,67.5],27:[63.4,74.6],28:[68.6,85.9],29:[75.5,83.6],30:[41.5,83.1],
 31:[56.2,29.5]};
-const PLOT_ROT={1:10,2:10,3:0,4:0,5:25,6:0,7:15,8:0,9:-25,10:-30,11:0,12:-20,13:-25,14:-20,
-15:-15,16:-20,17:15,18:-30,19:-30,20:-15,21:-30,22:-25,23:-15,24:0,25:-15,26:0,27:-15,
-28:-25,29:-35,30:15,31:15};
+const PLOT_ROT={1:-82,2:-85,3:-82,4:-85,5:-62,6:0,7:-18,8:-90,9:-22,10:-35,11:-5,12:-58,13:-55,14:-68,15:-18,16:-20,17:-68,18:-52,19:-48,20:-15,21:-28,22:-48,23:-22,24:0,25:-15,26:0,27:-48,28:-55,29:-50,30:-68,31:-62};
 const CHEST='<svg class="chest" viewBox="0 0 24 24"><rect x="2" y="9" width="20" height="11" rx="2" fill="#f5c542" stroke="#5a3a00" stroke-width="1.6"/><path d="M2 9a10 7 0 0 1 20 0z" fill="#ffd970" stroke="#5a3a00" stroke-width="1.6"/><rect x="10" y="11" width="4" height="5" fill="#5a3a00"/></svg>';
 let DATA={settlements:{}};
 let cur=null,selPlot=null,alertName='',registerInfo=null;
@@ -1509,7 +1510,7 @@ function renderPlots(){
    +(h&&alertName&&h.resident===alertName?' alert':'');
   b.style.left=x+'%';b.style.top=y+'%';
   b.style.transform='translate(-50%,-50%) rotate('+(PLOT_ROT[p]||0)+'deg)';
-  b.innerHTML=p+(h&&h.raid?CHEST:'');
+  b.innerHTML='<span style="transform:rotate('+(-(PLOT_ROT[p]||0))+'deg)">'+p+'</span>'+(h&&h.raid?CHEST:'');
   b.onclick=()=>plotClick(p);
   wrap.appendChild(b);
  }
