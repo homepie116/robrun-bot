@@ -1,0 +1,1800 @@
+# -*- coding: utf-8 -*-
+"""ROBRUN clan decoder manager - Discord bot v2."""
+import asyncio
+import json
+import os
+import re
+import sys
+import traceback
+sys.stdout.reconfigure(line_buffering=True)
+sys.stderr.reconfigure(line_buffering=True)
+from datetime import datetime, timezone, timedelta
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+DATA_PATH = os.path.join(BASE, "data.json")
+TOKEN_PATH = os.path.join(BASE, "token.txt")
+JST = timezone(timedelta(hours=9))
+POINTS = {"green": 1, "purple": 3, "gold": 5}
+LABELS = {"green": "🟢緑", "purple": "🟣紫", "gold": "🟡金"}
+EVICTION = {"purple": 50, "gold": 5}
+MAX_COUNT = 9999
+
+
+def load_data():
+    if os.path.exists(DATA_PATH):
+        try:
+            with open(DATA_PATH, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {"guilds": {}}
+
+
+def save_data():
+    tmp = DATA_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(DATA, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, DATA_PATH)
+
+
+DATA = load_data()
+
+
+def guild_data(guild_id):
+    return DATA["guilds"].setdefault(str(guild_id), {"members": {}, "board": None})
+
+
+def points_of(m):
+    return sum(m.get(k, 0) * POINTS[k] for k in POINTS)
+
+
+def totals(g):
+    t = {k: 0 for k in POINTS}
+    for m in g["members"].values():
+        for k in POINTS:
+            t[k] += m.get(k, 0)
+    return t
+
+
+def bar(cur, goal, width=10):
+    filled = min(width, int(width * cur / goal)) if goal else width
+    return "█" * filled + "░" * (width - filled)
+
+
+def build_embed(guild):
+    g = guild_data(guild.id)
+    t = totals(g)
+    total_pts = sum(t[k] * POINTS[k] for k in POINTS)
+    achieved = t["purple"] >= EVICTION["purple"] and t["gold"] >= EVICTION["gold"]
+    embed = discord.Embed(
+        title="🎉 追放権 達成！ クラン デコーダー管理" if achieved else "🔓 クラン デコーダー管理",
+        description=(
+            f"**合計　🟢緑 {t['green']}　🟣紫 {t['purple']}　🟡金 {t['gold']}**\n"
+            f"**合計ポイント：{total_pts} pt**（緑1・紫3・金5）"
+        ),
+        color=0xFFD700 if achieved else 0xE8A33D,
+    )
+    members = sorted(g["members"].items(), key=lambda kv: -points_of(kv[1]))
+    if members:
+        lines = []
+        for uid, m in members:
+            lines.append(
+                f"<@{uid}>　🟢{m.get('green',0)} 🟣{m.get('purple',0)} 🟡{m.get('gold',0)}"
+                f"　**{points_of(m)}pt**"
+            )
+        embed.add_field(name="メンバー別", value="\n".join(lines)[:1024], inline=False)
+    else:
+        embed.add_field(
+            name="メンバー別",
+            value="まだ登録がありません。数字を打って登録してね。",
+            inline=False,
+        )
+    embed.add_field(
+        name="追放権（紫50＋金5）までの進捗",
+        value=(
+            f"🟣紫 {t['purple']}/{EVICTION['purple']} {bar(t['purple'], EVICTION['purple'])}\n"
+            f"🟡金 {t['gold']}/{EVICTION['gold']} {bar(t['gold'], EVICTION['gold'])}"
+        ),
+        inline=False,
+    )
+    embed.set_footer(text="このスレッドに「緑 紫 金」の順で数字を打つと登録されるよ（例: 3 6 8）")
+    return embed
+
+
+async def purge_before(channel, msg):
+    """Delete older messages in the board channel/thread (pinned kept)."""
+    try:
+        await channel.purge(limit=50, before=msg,
+                            check=lambda m: not m.pinned)
+    except (discord.HTTPException, AttributeError):
+        pass
+
+
+async def maybe_notify_eviction(guild, channel):
+    g = guild_data(guild.id)
+    t = totals(g)
+    achieved = t["purple"] >= EVICTION["purple"] and t["gold"] >= EVICTION["gold"]
+    if achieved and not g.get("eviction_notified"):
+        g["eviction_notified"] = True
+        save_data()
+        try:
+            msg = await channel.send(
+                "🎉 **追放権を達成したよ！** "
+                f"🟣紫 {t['purple']}/{EVICTION['purple']}　🟡金 {t['gold']}/{EVICTION['gold']}")
+            await msg.pin()
+        except discord.HTTPException:
+            pass
+    elif not achieved and g.get("eviction_notified"):
+        g["eviction_notified"] = False
+        save_data()
+
+
+_board_lock = asyncio.Lock()
+
+
+async def update_board(guild):
+    """Repost the board at the bottom: send a fresh copy, delete the old one."""
+    async with _board_lock:
+        g = guild_data(guild.id)
+        board = g.get("board")
+        if not board:
+            return
+        channel = guild.get_channel_or_thread(board["channel_id"])
+        if channel is None:
+            channel = bot.get_channel(board["channel_id"])
+        if channel is None:
+            return
+        # If the board is already the newest message, edit it in place so
+        # the chat does not jump. Only repost when chat has moved past it.
+        try:
+            latest = [m async for m in channel.history(limit=1)]
+        except discord.HTTPException:
+            latest = []
+        if latest and latest[0].id == board["message_id"]:
+            try:
+                await latest[0].edit(embed=build_embed(guild), view=DecoderBoardButtons())
+            except discord.HTTPException:
+                pass
+            await purge_before(channel, latest[0])
+            await maybe_notify_eviction(guild, channel)
+            return
+        try:
+            new_msg = await channel.send(embed=build_embed(guild), view=DecoderBoardButtons())
+        except discord.HTTPException:
+            return
+        old_id = board["message_id"]
+        g["board"] = {"channel_id": board["channel_id"], "message_id": new_msg.id}
+        save_data()
+        try:
+            old_msg = await channel.fetch_message(old_id)
+            await old_msg.delete()
+        except discord.HTTPException:
+            pass
+        await purge_before(channel, new_msg)
+        await maybe_notify_eviction(guild, channel)
+
+
+def set_member(guild_id, user, green, purple, gold):
+    g = guild_data(guild_id)
+    g["members"][str(user.id)] = {
+        "name": user.display_name,
+        "green": green,
+        "purple": purple,
+        "gold": gold,
+        "updated": datetime.now(JST).isoformat(timespec="seconds"),
+    }
+    save_data()
+
+
+def clamp(v):
+    return max(0, min(MAX_COUNT, v))
+
+
+def adjust_member(guild_id, user, d_green, d_purple, d_gold):
+    cur = guild_data(guild_id)["members"].get(
+        str(user.id), {"green": 0, "purple": 0, "gold": 0})
+    g = clamp(cur.get("green", 0) + d_green)
+    p = clamp(cur.get("purple", 0) + d_purple)
+    au = clamp(cur.get("gold", 0) + d_gold)
+    set_member(guild_id, user, g, p, au)
+    return g, p, au
+
+
+class DecoderPanel(discord.ui.View):
+    """Persistent buttons: one tap = +/-1. Survives bot restarts."""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    async def _adjust(self, interaction, dg, dp, da):
+        g, p, au = adjust_member(interaction.guild_id, interaction.user, dg, dp, da)
+        await interaction.response.send_message(
+            f"🟢{g} 🟣{p} 🟡{au}（{g + p*3 + au*5}pt）", ephemeral=True)
+        await update_board(interaction.guild)
+
+    @discord.ui.button(label="🟢 +1", style=discord.ButtonStyle.secondary,
+                       custom_id="decoder:green_plus", row=0)
+    async def green_plus(self, interaction, button):
+        await self._adjust(interaction, 1, 0, 0)
+
+    @discord.ui.button(label="🟣 +1", style=discord.ButtonStyle.secondary,
+                       custom_id="decoder:purple_plus", row=0)
+    async def purple_plus(self, interaction, button):
+        await self._adjust(interaction, 0, 1, 0)
+
+    @discord.ui.button(label="🟡 +1", style=discord.ButtonStyle.secondary,
+                       custom_id="decoder:gold_plus", row=0)
+    async def gold_plus(self, interaction, button):
+        await self._adjust(interaction, 0, 0, 1)
+
+    @discord.ui.button(label="🟢 −1", style=discord.ButtonStyle.secondary,
+                       custom_id="decoder:green_minus", row=1)
+    async def green_minus(self, interaction, button):
+        await self._adjust(interaction, -1, 0, 0)
+
+    @discord.ui.button(label="🟣 −1", style=discord.ButtonStyle.secondary,
+                       custom_id="decoder:purple_minus", row=1)
+    async def purple_minus(self, interaction, button):
+        await self._adjust(interaction, 0, -1, 0)
+
+    @discord.ui.button(label="🟡 −1", style=discord.ButtonStyle.secondary,
+                       custom_id="decoder:gold_minus", row=1)
+    async def gold_minus(self, interaction, button):
+        await self._adjust(interaction, 0, 0, -1)
+
+    @discord.ui.button(label="まとめて登録", style=discord.ButtonStyle.primary,
+                       custom_id="decoder:register", row=2)
+    async def register_btn(self, interaction, button):
+        await interaction.response.send_modal(RegisterModal())
+
+    @discord.ui.button(label="一覧を見る", style=discord.ButtonStyle.secondary,
+                       custom_id="decoder:list", row=2)
+    async def list_btn(self, interaction, button):
+        await interaction.response.send_message(
+            embed=build_embed(interaction.guild), ephemeral=True)
+
+
+class DecoderBoardButtons(discord.ui.View):
+    """Only bulk-register and list buttons on the board."""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="まとめて登録", style=discord.ButtonStyle.primary,
+                       custom_id="decoder:register", row=0)
+    async def register_btn(self, interaction, button):
+        await interaction.response.send_modal(RegisterModal())
+
+    @discord.ui.button(label="一覧を見る", style=discord.ButtonStyle.secondary,
+                       custom_id="decoder:list", row=0)
+    async def list_btn(self, interaction, button):
+        await interaction.response.send_message(
+            embed=build_embed(interaction.guild), ephemeral=True)
+
+
+class RegisterModal(discord.ui.Modal, title="デコーダー所持数を登録"):
+    green = discord.ui.TextInput(label="🟢 緑（1pt）の個数", placeholder="0", max_length=4)
+    purple = discord.ui.TextInput(label="🟣 紫（3pt）の個数", placeholder="0", max_length=4)
+    gold = discord.ui.TextInput(label="🟡 金（5pt）の個数", placeholder="0", max_length=4)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            g = clamp(int(str(self.green.value).strip() or 0))
+            p = clamp(int(str(self.purple.value).strip() or 0))
+            au = clamp(int(str(self.gold.value).strip() or 0))
+        except ValueError:
+            await interaction.response.send_message(
+                "数字だけ入れてね（例：12）。", ephemeral=True
+            )
+            return
+        set_member(interaction.guild_id, interaction.user, g, p, au)
+        pts = g + p * 3 + au * 5
+        await interaction.response.send_message(
+            f"登録したよ：🟢{g} 🟣{p} 🟡{au}（{pts}pt）", ephemeral=True
+        )
+        await update_board(interaction.guild)
+
+
+intents = discord.Intents.default()
+intents.message_content = True
+bot = commands.Bot(command_prefix="!", intents=intents)
+decoder = app_commands.Group(name="decoder", description="クランのデコーダー管理")
+
+
+@decoder.command(name="register", description="自分のデコーダー所持数を登録する")
+@app_commands.guild_only()
+async def cmd_register(interaction: discord.Interaction):
+    await interaction.response.send_modal(RegisterModal())
+
+
+@decoder.command(name="set", description="自分の所持数をまとめて上書きする")
+@app_commands.describe(green="緑の個数", purple="紫の個数", gold="金の個数")
+@app_commands.guild_only()
+async def cmd_set(interaction: discord.Interaction, green: int, purple: int, gold: int):
+    g, p, au = clamp(green), clamp(purple), clamp(gold)
+    set_member(interaction.guild_id, interaction.user, g, p, au)
+    await interaction.response.send_message(
+        f"登録したよ：🟢{g} 🟣{p} 🟡{au}（{g + p*3 + au*5}pt）", ephemeral=True
+    )
+    await update_board(interaction.guild)
+
+
+async def change(interaction, green, purple, gold, sign):
+    gdata = guild_data(interaction.guild_id)
+    cur = gdata["members"].get(str(interaction.user.id), {"green": 0, "purple": 0, "gold": 0})
+    g = clamp(cur.get("green", 0) + sign * green)
+    p = clamp(cur.get("purple", 0) + sign * purple)
+    au = clamp(cur.get("gold", 0) + sign * gold)
+    set_member(interaction.guild_id, interaction.user, g, p, au)
+    word = "増やした" if sign > 0 else "減らした"
+    await interaction.response.send_message(
+        f"{word}よ。今の所持数：🟢{g} 🟣{p} 🟡{au}（{g + p*3 + au*5}pt）",
+        ephemeral=True,
+    )
+    await update_board(interaction.guild)
+
+
+@decoder.command(name="add", description="拾った分を足す")
+@app_commands.describe(green="増えた緑", purple="増えた紫", gold="増えた金")
+@app_commands.guild_only()
+async def cmd_add(interaction: discord.Interaction, green: int = 0, purple: int = 0, gold: int = 0):
+    await change(interaction, abs(green), abs(purple), abs(gold), +1)
+
+
+@decoder.command(name="use", description="使った分を引く")
+@app_commands.describe(green="使った緑", purple="使った紫", gold="使った金")
+@app_commands.guild_only()
+async def cmd_use(interaction: discord.Interaction, green: int = 0, purple: int = 0, gold: int = 0):
+    await change(interaction, abs(green), abs(purple), abs(gold), -1)
+
+
+@decoder.command(name="list", description="クラン全体の一覧と合計を見る")
+@app_commands.guild_only()
+async def cmd_list(interaction: discord.Interaction):
+    await interaction.response.send_message(embed=build_embed(interaction.guild))
+
+
+@decoder.command(name="me", description="自分の登録内容を見る")
+@app_commands.guild_only()
+async def cmd_me(interaction: discord.Interaction):
+    m = guild_data(interaction.guild_id)["members"].get(str(interaction.user.id))
+    if not m:
+        await interaction.response.send_message(
+            "まだ未登録。`/decoder register` で登録してね。", ephemeral=True
+        )
+        return
+    await interaction.response.send_message(
+        f"🟢{m.get('green',0)} 🟣{m.get('purple',0)} 🟡{m.get('gold',0)}"
+        f"（{points_of(m)}pt）　更新：{m.get('updated','-')}",
+        ephemeral=True,
+    )
+
+
+@decoder.command(name="board", description="このチャンネルに常時更新される集計表を置く")
+@app_commands.guild_only()
+async def cmd_board(interaction: discord.Interaction):
+    try:
+        msg = await interaction.channel.send(embed=build_embed(interaction.guild), view=DecoderBoardButtons())
+    except discord.Forbidden:
+        await interaction.response.send_message(
+            "このチャンネル／スレッドにBotが書き込めないよ。チャンネルの権限でDecoder-botに「チャンネルを見る」と「メッセージを送信」を許可してね。",
+            ephemeral=True)
+        return
+    g = guild_data(interaction.guild_id)
+    g["board"] = {"channel_id": interaction.channel_id, "message_id": msg.id}
+    save_data()
+    await interaction.response.send_message(
+        "集計表を置いたよ。登録が変わるたびに一番下へ出し直される。",
+        ephemeral=True,
+    )
+
+
+@decoder.command(name="panel", description="ボタン式の操作パネルを置く（タップで増減）")
+@app_commands.guild_only()
+async def cmd_panel(interaction: discord.Interaction):
+    await interaction.response.send_message(
+        "デコーダーを拾ったら +1、使ったら −1 をタップしてね。",
+        view=DecoderPanel())
+
+
+@decoder.command(name="setuser", description="【管理者】他のメンバーの所持数を直す")
+@app_commands.describe(user="対象メンバー", green="緑", purple="紫", gold="金")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def cmd_setuser(interaction: discord.Interaction, user: discord.Member,
+                      green: int, purple: int, gold: int):
+    set_member(interaction.guild_id, user, clamp(green), clamp(purple), clamp(gold))
+    await interaction.response.send_message(f"{user.display_name} の登録を直したよ。", ephemeral=True)
+    await update_board(interaction.guild)
+
+
+@decoder.command(name="reset", description="【管理者】全員の登録を消す（ワイプ時）")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def cmd_reset(interaction: discord.Interaction):
+    g = guild_data(interaction.guild_id)
+    g["members"] = {}
+    save_data()
+    await interaction.response.send_message("全員の登録を消したよ。", ephemeral=True)
+    await update_board(interaction.guild)
+
+
+
+# ---------- 拠点住所の一覧 ----------
+DISTRICTS = ["Highlands", "Rivertown", "Fallrock", "El Peso", "Dustbowl",
+             "Redstone", "Fairfield", "Rustvale", "Loneford", "Cascadas"]
+
+
+def build_base_embed(guild):
+    g = guild_data(guild.id)
+    bases = g.get("bases", {})
+    embed = discord.Embed(title="🏠 クラン拠点住所一覧", color=0x4A90D9)
+    if not bases:
+        embed.description = "まだ登録がありません。「住所を登録」ボタンから登録してね。"
+    else:
+        def sort_key(item):
+            b = item[1]
+            d = DISTRICTS.index(b["district"]) if b["district"] in DISTRICTS else 99
+            return (d, b.get("number", 0))
+        lines = []
+        for uid, b in sorted(bases.items(), key=sort_key):
+            loc = f"　{b['location']}" if b.get("location") else ""
+            lines.append(f"**{b['district']} {b['number']}**{loc}　<@{uid}>")
+        embed.description = "\n".join(lines)
+    embed.set_footer(text="「住所を登録」ボタンで登録・更新できるよ")
+    return embed
+
+
+async def update_base_board(guild):
+    async with _board_lock:
+        g = guild_data(guild.id)
+        board = g.get("base_board")
+        if not board:
+            return
+        channel = guild.get_channel_or_thread(board["channel_id"])
+        if channel is None:
+            channel = bot.get_channel(board["channel_id"])
+        if channel is None:
+            return
+        try:
+            latest = [m async for m in channel.history(limit=1)]
+        except discord.HTTPException:
+            latest = []
+        if latest and latest[0].id == board["message_id"]:
+            try:
+                await latest[0].edit(embed=build_base_embed(guild), view=BaseBoardButtons())
+            except discord.HTTPException:
+                pass
+            await purge_before(channel, latest[0])
+            return
+        try:
+            new_msg = await channel.send(embed=build_base_embed(guild), view=BaseBoardButtons())
+        except discord.HTTPException:
+            return
+        old_id = board["message_id"]
+        g["base_board"] = {"channel_id": board["channel_id"], "message_id": new_msg.id}
+        save_data()
+        try:
+            old_msg = await channel.fetch_message(old_id)
+            await old_msg.delete()
+        except discord.HTTPException:
+            pass
+        await purge_before(channel, new_msg)
+
+
+class BaseModal(discord.ui.Modal, title="拠点住所を登録"):
+    district = discord.ui.TextInput(
+        label="地区", placeholder="Highlands / Rivertown / Fallrock / El Peso など", max_length=30)
+    number = discord.ui.TextInput(label="集落No.（1〜51）", placeholder="41", max_length=2)
+    location = discord.ui.TextInput(
+        label="場所メモ（任意）", placeholder="左側三軒の一番下、丘の上 など",
+        required=False, max_length=100)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        name = str(self.district.value).strip()
+        match = next((d for d in DISTRICTS if d.lower() == name.lower()), None)
+        if match is None:
+            await interaction.response.send_message(
+                "地区名が見つからないよ。次の中から選んでね：\n" + " / ".join(DISTRICTS),
+                ephemeral=True)
+            return
+        try:
+            num = int(str(self.number.value).strip())
+        except ValueError:
+            num = 0
+        if not 1 <= num <= 51:
+            await interaction.response.send_message(
+                "集落No.は1〜51の数字で入れてね。", ephemeral=True)
+            return
+        g = guild_data(interaction.guild_id)
+        g.setdefault("bases", {})[str(interaction.user.id)] = {
+            "district": match, "number": num,
+            "location": str(self.location.value).strip(),
+        }
+        save_data()
+        await interaction.response.send_message(
+            f"登録したよ：**{match} {num}**", ephemeral=True)
+        await update_base_board(interaction.guild)
+
+
+class BaseBoardButtons(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="住所を登録", style=discord.ButtonStyle.primary,
+                       custom_id="base:register", row=0)
+    async def register_btn(self, interaction, button):
+        await interaction.response.send_modal(BaseModal())
+
+    @discord.ui.button(label="一覧を見る", style=discord.ButtonStyle.secondary,
+                       custom_id="base:list", row=0)
+    async def list_btn(self, interaction, button):
+        await interaction.response.send_message(
+            embed=build_base_embed(interaction.guild), ephemeral=True)
+
+
+base = app_commands.Group(name="base", description="クランの拠点住所一覧")
+
+
+@base.command(name="board", description="このチャンネルに拠点住所一覧を置く")
+@app_commands.guild_only()
+async def cmd_base_board(interaction: discord.Interaction):
+    try:
+        msg = await interaction.channel.send(
+            embed=build_base_embed(interaction.guild), view=BaseBoardButtons())
+    except discord.Forbidden:
+        await interaction.response.send_message(
+            "このチャンネル／スレッドにBotが書き込めないよ。チャンネルの権限でDecoder-botに「チャンネルを見る」と「メッセージを送信」を許可してね。",
+            ephemeral=True)
+        return
+    g = guild_data(interaction.guild_id)
+    g["base_board"] = {"channel_id": interaction.channel_id, "message_id": msg.id}
+    save_data()
+    await interaction.response.send_message(
+        "拠点住所一覧を置いたよ。発言があるたびに一番下へ移動する。", ephemeral=True)
+
+
+@base.command(name="list", description="拠点住所一覧を見る")
+@app_commands.guild_only()
+async def cmd_base_list(interaction: discord.Interaction):
+    await interaction.response.send_message(
+        embed=build_base_embed(interaction.guild), ephemeral=True)
+
+
+@base.command(name="remove", description="自分の住所登録を消す")
+@app_commands.guild_only()
+async def cmd_base_remove(interaction: discord.Interaction):
+    g = guild_data(interaction.guild_id)
+    g.get("bases", {}).pop(str(interaction.user.id), None)
+    save_data()
+    await interaction.response.send_message("自分の住所登録を消したよ。", ephemeral=True)
+    await update_base_board(interaction.guild)
+
+
+
+# ---------- Highlands 1〜51 情報リスト ----------
+def build_highland_embed(guild):
+    g = guild_data(guild.id)
+    info = g.get("highland", {})
+    lines = []
+    for n in range(1, 52):
+        entry = info.get(str(n))
+        if entry and entry.get("info"):
+            text = entry["info"]
+            if len(text) > 60:
+                text = text[:60] + "…"
+            lines.append(f"**{n}**：{text}")
+        else:
+            lines.append(f"**{n}**：—")
+    embed = discord.Embed(
+        title="🗺️ Highlands 1〜51 情報リスト",
+        description="\n".join(lines),
+        color=0x7FB069,
+    )
+    embed.set_footer(text="編集は「情報を編集」ボタン、または「番号 情報」と打つ（例: 41 左側三軒の一番下）")
+    return embed
+
+
+async def update_highland_board(guild):
+    async with _board_lock:
+        g = guild_data(guild.id)
+        board = g.get("highland_board")
+        if not board:
+            return
+        channel = guild.get_channel_or_thread(board["channel_id"])
+        if channel is None:
+            channel = bot.get_channel(board["channel_id"])
+        if channel is None:
+            return
+        try:
+            latest = [m async for m in channel.history(limit=1)]
+        except discord.HTTPException:
+            latest = []
+        if latest and latest[0].id == board["message_id"]:
+            try:
+                await latest[0].edit(embed=build_highland_embed(guild), view=HighlandButtons())
+            except discord.HTTPException:
+                pass
+            await purge_before(channel, latest[0])
+            return
+        try:
+            new_msg = await channel.send(embed=build_highland_embed(guild), view=HighlandButtons())
+        except discord.HTTPException:
+            return
+        old_id = board["message_id"]
+        g["highland_board"] = {"channel_id": board["channel_id"], "message_id": new_msg.id}
+        save_data()
+        try:
+            old_msg = await channel.fetch_message(old_id)
+            await old_msg.delete()
+        except discord.HTTPException:
+            pass
+        await purge_before(channel, new_msg)
+
+
+def set_highland(guild_id, user, number, text):
+    g = guild_data(guild_id)
+    info = g.setdefault("highland", {})
+    if text.strip() in ("削除", "消す", "clear", "-"):
+        info.pop(str(number), None)
+    else:
+        info[str(number)] = {
+            "info": text.strip()[:200],
+            "editor": user.display_name,
+            "updated": datetime.now(JST).isoformat(timespec="seconds"),
+        }
+    save_data()
+
+
+class HighlandModal(discord.ui.Modal, title="Highlands情報を編集"):
+    number = discord.ui.TextInput(label="集落No.（1〜51）", placeholder="41", max_length=2)
+    info = discord.ui.TextInput(
+        label="情報（「削除」で消去）", placeholder="敵クラン拠点、紫デコーダー2個必要 など",
+        max_length=200)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            num = int(str(self.number.value).strip())
+        except ValueError:
+            num = 0
+        if not 1 <= num <= 51:
+            await interaction.response.send_message(
+                "集落No.は1〜51の数字で入れてね。", ephemeral=True)
+            return
+        set_highland(interaction.guild_id, interaction.user, num, str(self.info.value))
+        await interaction.response.send_message(
+            f"Highlands {num} を更新したよ。", ephemeral=True)
+        await update_highland_board(interaction.guild)
+
+
+class HighlandButtons(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+        self.add_item(HighlandSelect(1, 17, 1))
+        self.add_item(HighlandSelect(18, 34, 2))
+        self.add_item(HighlandSelect(35, 51, 3))
+
+    @discord.ui.button(label="情報を編集", style=discord.ButtonStyle.primary,
+                       custom_id="highland:edit", row=0)
+    async def edit_btn(self, interaction, button):
+        await interaction.response.send_modal(HighlandModal())
+
+    @discord.ui.button(label="一覧を見る", style=discord.ButtonStyle.secondary,
+                       custom_id="highland:list", row=0)
+    async def list_btn(self, interaction, button):
+        await interaction.response.send_message(
+            embed=build_highland_embed(interaction.guild), ephemeral=True)
+
+
+
+# ---------- Highlands 詳細（番号選択・スクショ保存） ----------
+HIGHLAND_IMG_DIR = os.path.join(BASE, "highland_images")
+
+
+def highland_image_path(number):
+    return os.path.join(HIGHLAND_IMG_DIR, f"{number}.png")
+
+
+def build_highland_detail(guild, number):
+    g = guild_data(guild.id)
+    entry = g.get("highland", {}).get(str(number), {})
+    embed = discord.Embed(title=f"🗺️ Highlands {number}", color=0x7FB069)
+    embed.description = entry.get("info") or "情報はまだないよ。"
+    if entry.get("detail"):
+        embed.add_field(name="詳しい情報", value=entry["detail"][:1024], inline=False)
+    if entry.get("editor"):
+        embed.set_footer(text=f"最終編集: {entry['editor']}")
+    return embed
+
+
+class HighlandDetailModal(discord.ui.Modal):
+    def __init__(self, number, current=""):
+        super().__init__(title=f"Highlands {number} の詳しい情報")
+        self.number = number
+        self.detail = discord.ui.TextInput(
+            label="詳しい情報", style=discord.TextStyle.paragraph,
+            placeholder="所有クラン、家の配置、弱い場所、必要なデコーダー数など",
+            default=current[:1000] or None, required=False, max_length=1000)
+        self.add_item(self.detail)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        g = guild_data(interaction.guild_id)
+        entry = g.setdefault("highland", {}).setdefault(str(self.number), {})
+        entry["detail"] = str(self.detail.value).strip()
+        entry["editor"] = interaction.user.display_name
+        entry["updated"] = datetime.now(JST).isoformat(timespec="seconds")
+        save_data()
+        await interaction.response.send_message(
+            embed=build_highland_detail(interaction.guild, self.number), ephemeral=True)
+        await update_highland_board(interaction.guild)
+
+
+class HighlandDetailButtons(discord.ui.View):
+    def __init__(self, number):
+        super().__init__(timeout=600)
+        self.number = number
+
+    @discord.ui.button(label="詳しい情報を編集", style=discord.ButtonStyle.primary)
+    async def edit_detail(self, interaction, button):
+        g = guild_data(interaction.guild_id)
+        current = g.get("highland", {}).get(str(self.number), {}).get("detail", "")
+        await interaction.response.send_modal(
+            HighlandDetailModal(self.number, current))
+
+
+class HighlandSelect(discord.ui.Select):
+    def __init__(self, start, end, row):
+        options = [discord.SelectOption(label=f"Highlands {n}", value=str(n))
+                   for n in range(start, end + 1)]
+        super().__init__(placeholder=f"番号を選ぶ（{start}〜{end}）",
+                         options=options, custom_id=f"highland:select{start}", row=row)
+
+    async def callback(self, interaction: discord.Interaction):
+        number = int(self.values[0])
+        embed = build_highland_detail(interaction.guild, number)
+        path = highland_image_path(number)
+        if os.path.exists(path):
+            file = discord.File(path, filename=f"highland_{number}.png")
+            embed.set_image(url=f"attachment://highland_{number}.png")
+            await interaction.response.send_message(
+                embed=embed, file=file, view=HighlandDetailButtons(number),
+                ephemeral=True)
+        else:
+            embed.set_footer(text="スクショはまだないよ。スレッドに番号付きで画像を貼ると保存される")
+            await interaction.response.send_message(
+                embed=embed, view=HighlandDetailButtons(number), ephemeral=True)
+
+
+highland = app_commands.Group(name="highland", description="Highlands 1〜51 情報リスト")
+
+
+@highland.command(name="board", description="このチャンネルにHighlands情報リストを置く")
+@app_commands.guild_only()
+async def cmd_highland_board(interaction: discord.Interaction):
+    try:
+        msg = await interaction.channel.send(
+            embed=build_highland_embed(interaction.guild), view=HighlandButtons())
+    except discord.Forbidden:
+        await interaction.response.send_message(
+            "このチャンネル／スレッドにBotが書き込めないよ。チャンネルの権限でDecoder-botに「チャンネルを見る」と「メッセージを送信」を許可してね。",
+            ephemeral=True)
+        return
+    g = guild_data(interaction.guild_id)
+    g["highland_board"] = {"channel_id": interaction.channel_id, "message_id": msg.id}
+    save_data()
+    await interaction.response.send_message(
+        "Highlands情報リストを置いたよ。誰でも編集できる。", ephemeral=True)
+
+
+@highland.command(name="list", description="Highlands情報リストを見る")
+@app_commands.guild_only()
+async def cmd_highland_list(interaction: discord.Interaction):
+    await interaction.response.send_message(
+        embed=build_highland_embed(interaction.guild), ephemeral=True)
+
+
+
+@decoder.command(name="debug", description="集計表の記録を確認する")
+@app_commands.guild_only()
+async def cmd_debug(interaction: discord.Interaction):
+    g = guild_data(interaction.guild_id)
+    board = g.get("board") or {}
+    await interaction.response.send_message(
+        f"記録されてる集計表の場所: {board.get('channel_id')}\n"
+        f"今のチャンネル: {interaction.channel_id}\n"
+        f"登録メンバー数: {len(g.get('members', {}))}",
+        ephemeral=True)
+
+
+bot.tree.add_command(decoder)
+bot.tree.add_command(base)
+bot.tree.add_command(highland)
+
+
+_view_registered = False
+
+
+@bot.event
+async def on_ready():
+    global _view_registered
+    if not _view_registered:
+        bot.add_view(DecoderBoardButtons())
+        bot.add_view(BaseBoardButtons())
+        bot.add_view(HighlandButtons())
+        _view_registered = True
+    for guild in bot.guilds:
+        bot.tree.copy_global_to(guild=guild)
+        await bot.tree.sync(guild=guild)
+    invite = (
+        "https://discord.com/oauth2/authorize"
+        f"?client_id={bot.user.id}&scope=bot%20applications.commands&permissions=19456"
+    )
+    asyncio.create_task(start_map_server())
+    print(f"起動したよ: {bot.user}（サーバー数 {len(bot.guilds)}）")
+    print("Botをサーバーへ招待するURL:")
+    print(invite)
+    print("この黒い画面を閉じるとBotも止まるよ。")
+
+
+@bot.event
+async def on_guild_join(guild):
+    bot.tree.copy_global_to(guild=guild)
+    await bot.tree.sync(guild=guild)
+    print(f"新しいサーバーに入ったよ: {guild.name}")
+
+
+_follow_tasks = {}
+
+
+@bot.event
+async def on_message(message):
+    """Keep the board at the bottom: when someone posts below it in the
+    board channel/thread, move the board under their message."""
+    if message.guild is None or message.author.bot:
+        return
+    g = guild_data(message.guild.id)
+    board = g.get("board")
+    base_board = g.get("base_board")
+    in_decoder = board and board["channel_id"] == message.channel.id
+    in_base = base_board and base_board["channel_id"] == message.channel.id
+    highland_board = g.get("highland_board")
+    in_highland = highland_board and highland_board["channel_id"] == message.channel.id
+    if not in_decoder and not in_base and not in_highland:
+        return
+    if in_decoder and board["message_id"] == message.id:
+        return
+    if in_base and base_board["message_id"] == message.id:
+        return
+    if in_highland and message.attachments:
+        m_img = re.match(r"^(\d{1,2})\b", (message.content or "").strip())
+        if m_img and 1 <= int(m_img.group(1)) <= 51:
+            num = int(m_img.group(1))
+            att = message.attachments[0]
+            if (att.content_type or "").startswith("image/"):
+                os.makedirs(HIGHLAND_IMG_DIR, exist_ok=True)
+                try:
+                    await att.save(highland_image_path(num))
+                    await message.add_reaction("🖼️")
+                except discord.HTTPException:
+                    pass
+    if in_highland:
+        m = re.match(r"^(\d{1,2})[\s　:：]+(.+)$", (message.content or "").strip(), re.S)
+        if m and 1 <= int(m.group(1)) <= 51:
+            set_highland(message.guild.id, message.author, int(m.group(1)), m.group(2))
+            try:
+                await message.add_reaction("✅")
+            except discord.HTTPException:
+                pass
+    nums = re.findall(r"\d+", message.content or "")
+    if in_decoder and len(nums) == 3 and re.fullmatch(r"[\d\s,、]+", message.content.strip()):
+        g, pu, au = (clamp(int(n)) for n in nums)
+        set_member(message.guild.id, message.author, g, pu, au)
+        try:
+            await message.add_reaction("✅")
+        except discord.HTTPException:
+            pass
+    gid = message.guild.id
+    old = _follow_tasks.get(gid)
+    if old and not old.done():
+        old.cancel()
+
+    async def follow():
+        try:
+            await asyncio.sleep(2)
+        except asyncio.CancelledError:
+            return
+        if in_decoder:
+            await update_board(message.guild)
+        if in_base:
+            await update_base_board(message.guild)
+        if in_highland:
+            await update_highland_board(message.guild)
+
+    _follow_tasks[gid] = asyncio.create_task(follow())
+
+# ================= 土地マップ Webサーバー =================
+import hashlib as _hashlib
+import secrets as _secrets
+import time as _time
+import urllib.parse as _urlparse
+
+MAP_DATA_PATH = os.path.join(BASE, "map_data.json")
+MAP_BG_PATH = os.path.join(BASE, "map-bg.png")
+MAP_LOG_PATH = os.path.join(BASE, "map_log.jsonl")
+MAP_SESSIONS_PATH = os.path.join(BASE, "map_sessions.json")
+_DISCORD_API = "https://discord.com/api"
+_oauth_states = {}
+
+
+def _map_env(name):
+    val = os.environ.get(name, "").strip()
+    if val:
+        return val
+    env_path = os.path.join(BASE, ".env")
+    if os.path.exists(env_path):
+        try:
+            with open(env_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line.startswith(name + "="):
+                        return line.split("=", 1)[1].strip().strip('"').strip("'")
+        except Exception:
+            pass
+    return ""
+
+
+def _map_client_id():
+    return _map_env("DISCORD_CLIENT_ID") or "1585435560619675681"
+
+
+def _map_base_url():
+    return (_map_env("MAP_BASE_URL") or "http://78.154.103.60:9217").rstrip("/")
+
+
+def _load_map_sessions():
+    if os.path.exists(MAP_SESSIONS_PATH):
+        try:
+            with open(MAP_SESSIONS_PATH, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            if isinstance(d, dict):
+                return d
+        except Exception:
+            pass
+    return {}
+
+
+MAP_SESSIONS = _load_map_sessions()
+
+
+def _save_map_sessions():
+    tmp = MAP_SESSIONS_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(MAP_SESSIONS, f, ensure_ascii=False)
+    os.replace(tmp, MAP_SESSIONS_PATH)
+
+
+def _map_log(user, action, summary):
+    entry = {
+        "time": datetime.now(JST).isoformat(timespec="seconds"),
+        "user_id": str(user.get("id") or ""),
+        "user_name": user.get("display_name") or user.get("username") or "",
+        "action": action,
+        "summary": summary,
+    }
+    try:
+        with open(MAP_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception:
+        traceback.print_exc()
+    return entry
+
+
+def _house_desc(h):
+    bits = []
+    if h.get("resident"):
+        bits.append("住民:" + h["resident"])
+    if h.get("clan"):
+        bits.append("クラン")
+    if h.get("raid"):
+        bits.append("レイド候補")
+    if h.get("note"):
+        bits.append("メモ:" + h["note"][:40])
+    return "（" + "、".join(bits) + "）" if bits else ""
+
+
+def _map_diff_summary(old, new):
+    parts = []
+    old_s = old.get("settlements", {})
+    new_s = new.get("settlements", {})
+    for key in sorted(set(old_s) | set(new_s), key=lambda k: int(k)):
+        o = old_s.get(key) or {"name": "", "memo": "", "houses": {}}
+        n = new_s.get(key) or {"name": "", "memo": "", "houses": {}}
+        if o == n:
+            continue
+        changes = []
+        if o.get("name") != n.get("name"):
+            changes.append("名前「%s」→「%s」" % (o.get("name") or "", n.get("name") or ""))
+        if o.get("memo") != n.get("memo"):
+            changes.append("土地メモ変更")
+        oh, nh = o.get("houses") or {}, n.get("houses") or {}
+        for plot in sorted(set(oh) | set(nh), key=lambda k: int(k)):
+            if plot not in oh:
+                changes.append("区画%sに家を追加%s" % (plot, _house_desc(nh[plot])))
+            elif plot not in nh:
+                changes.append("区画%sの家を削除%s" % (plot, _house_desc(oh[plot])))
+            elif oh[plot] != nh[plot]:
+                changes.append("区画%sの家を変更%s" % (plot, _house_desc(nh[plot])))
+        if changes:
+            parts.append("土地%s: %s" % (key, "、".join(changes)))
+    if not parts:
+        return "変更なし"
+    text = " / ".join(parts)
+    return text[:1000]
+
+
+def _load_map_data():
+    if os.path.exists(MAP_DATA_PATH):
+        try:
+            with open(MAP_DATA_PATH, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            if isinstance(d, dict) and isinstance(d.get("settlements"), dict):
+                return d
+        except Exception:
+            pass
+    return {"settlements": {}}
+
+
+MAP_DATA = _load_map_data()
+
+
+def _save_map_data():
+    tmp = MAP_DATA_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(MAP_DATA, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, MAP_DATA_PATH)
+
+
+def _sanitize_map_data(raw):
+    out = {"settlements": {}}
+    if not isinstance(raw, dict):
+        return out
+    src = raw.get("settlements")
+    if not isinstance(src, dict):
+        return out
+    for key, val in src.items():
+        try:
+            num = int(key)
+        except (TypeError, ValueError):
+            continue
+        if not (1 <= num <= 51) or not isinstance(val, dict):
+            continue
+        houses = {}
+        hsrc = val.get("houses")
+        if isinstance(hsrc, dict):
+            for hk, hv in hsrc.items():
+                try:
+                    plot = int(hk)
+                except (TypeError, ValueError):
+                    continue
+                if not (1 <= plot <= 31) or not isinstance(hv, dict):
+                    continue
+                houses[str(plot)] = {
+                    "raid": bool(hv.get("raid")),
+                    "clan": bool(hv.get("clan")),
+                    "resident": str(hv.get("resident") or "")[:60],
+                    "note": str(hv.get("note") or "")[:500],
+                }
+        name = str(val.get("name") or "")[:80]
+        memo = str(val.get("memo") or "")[:2000]
+        if name or memo or houses:
+            out["settlements"][str(num)] = {"name": name, "memo": memo, "houses": houses}
+    return out
+
+
+MAP_HTML = r"""<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Highlands土地マップ</title>
+<style>
+*{box-sizing:border-box}html,body{width:100%;max-width:100%;overflow-x:hidden}
+body{margin:0;background:#1b1b1d;color:#f3ecdf;font-family:"Yu Gothic UI","Hiragino Kaku Gothic ProN",sans-serif}
+#banner{display:none;background:#8c1d1d;color:#fff;padding:10px 14px;font-weight:bold;font-size:17px}
+#banner button{margin-left:12px}
+#wrap{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;padding:18px;height:100vh;width:100%}
+#left{display:flex;flex-direction:column;gap:12px;min-width:0;min-height:0}
+#authBar{display:flex;align-items:center;justify-content:flex-end;gap:6px;font-size:12px;flex-wrap:nowrap;min-height:30px}
+#authBar>span:first-child{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#c9b995}
+#authBar button{white-space:nowrap;flex:none;padding:5px 11px;font-size:12px;border-radius:999px}
+#authBar img{width:24px;height:24px;border-radius:50%}
+#search{width:100%;padding:12px 14px;font-size:14px;background:#241a0d;color:#f3ecdf;border:1px solid #4a3517;border-radius:9px;outline:none}
+#search:focus{border-color:#e8a33d}
+#search::placeholder{color:#9a8560}
+#listTitle{font-size:21px;font-weight:bold;margin:2px 0 0;color:#f7ecd2}
+#list{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;align-content:start;padding-right:6px;scrollbar-width:thin;scrollbar-color:#6b5a40 transparent}
+.tile{position:relative;background:linear-gradient(180deg,#2e2110,#241a0d);border:1px solid #4a3517;border-top:2px solid #c98a2e;border-radius:10px;padding:9px 10px;cursor:pointer;height:104px;overflow:hidden;transition:border-color .15s,background .15s}
+.tile:hover,.tile.hl{border-color:#e8a33d;background:linear-gradient(180deg,#3a2a14,#2b1f0e)}
+.tile .num{font-size:13px;color:#f7ecd2;font-weight:bold;margin-bottom:5px}
+.tile .memo{font-size:12px;line-height:1.4;color:#e8dcc2;white-space:pre-wrap;word-break:break-word;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
+.tile .res{color:#5ea8ff;font-size:12px;line-height:1.4;white-space:pre-wrap;word-break:break-word}
+.chest{position:absolute;top:6px;right:7px;width:19px;height:19px;filter:drop-shadow(0 0 3px rgba(0,0,0,.8))}
+#right{position:relative;min-width:0;min-height:0;background-color:#2a1c0d;background-image:radial-gradient(rgba(255,220,170,.13) 1px,transparent 1.5px);background-size:22px 22px;border:1px solid #4a3517;border-radius:14px;overflow:hidden}
+#mapTitle{position:absolute;top:16px;left:20px;font-size:14px;letter-spacing:.35em;color:#d8c9a8;font-weight:bold;z-index:2;pointer-events:none}
+#compass{position:absolute;top:12px;right:16px;z-index:2;pointer-events:none;text-align:center;color:#d8c9a8}
+#compass .n{font-size:11px;font-weight:bold;line-height:1}
+#compass .ring{width:34px;height:34px;border:1px solid rgba(216,201,168,.6);border-radius:50%;display:flex;align-items:center;justify-content:center;margin-top:2px}
+#compass .arrow{width:0;height:0;border-left:5px solid transparent;border-right:5px solid transparent;border-bottom:13px solid #e8a33d}
+#mapCaption{position:absolute;left:16px;bottom:12px;font-size:12px;color:#c9b995;z-index:2;pointer-events:none}
+#hexmap{display:block;width:100%;height:100%}
+.hex{fill:#5d4630;stroke:rgba(243,236,223,.5);stroke-width:1.2;cursor:pointer;transition:fill .15s}
+.hex.star{fill:#9a6a1f}
+.hex.facHex{fill:#55402b;cursor:default}
+.hex:hover,.hex.hl{fill:#7a5c39}
+.hex.star:hover,.hex.star.hl{fill:#b57f27}
+.hexnum{fill:#f7ecd2;font-size:16px;font-weight:600;text-anchor:middle;pointer-events:none}
+#detail{position:fixed;inset:0;background:rgba(0,0,0,.72);display:none;align-items:center;justify-content:center;z-index:10}
+#detailBox{background:#241a10;border:1px solid #4a3517;border-radius:14px;width:min(1180px,97vw);max-height:97vh;overflow:auto;padding:16px}
+#dHead{display:flex;align-items:center;gap:12px}
+#dTitle{font-size:28px;color:#e8a33d;font-weight:bold}
+#dBanner{display:none;background:#8c1d1d;color:#fff;padding:8px 12px;border-radius:8px;font-weight:bold;margin:8px 0}
+#dBody{display:flex;gap:14px;align-items:flex-start}
+#plotWrap{position:relative;flex:1.5;min-width:0;max-width:min(760px,calc(97vh - 150px));margin:0 auto}
+#plotWrap img{width:100%;display:block;border-radius:10px}
+.plot{position:absolute;width:5.6%;aspect-ratio:.8;transform:translate(-50%,-50%);border:1.5px dashed rgba(255,255,255,.55);background:rgba(255,255,255,.08);color:rgba(255,255,255,.85);font-size:clamp(10px,1.15vw,16px);cursor:pointer;border-radius:3px;padding:0;display:flex;align-items:center;justify-content:center}
+.plot.house{background:#4a3220;border:2px solid #e8a33d;color:#fff;font-weight:bold}
+.plot.clan{background:#1d4e89;border-color:#6db3ff}
+.plot.sel{outline:3px solid #fff}
+.plot .chest{width:14px;height:14px;top:-7px;right:-7px}
+@keyframes blink{0%,100%{background:#c02626;box-shadow:0 0 0 0 rgba(255,60,60,.8)}50%{background:#ff5555;box-shadow:0 0 0 14px rgba(255,60,60,0)}}
+.plot.alert{animation:blink .8s infinite;border-color:#fff;color:#fff;z-index:2}
+#dSide{flex:1;min-width:260px;display:flex;flex-direction:column;gap:10px;background:#2a1c0d;border:1px solid #4a3517;border-radius:12px;padding:14px}
+#houseEdit{border-top:1px solid #4a3517;padding-top:10px}
+label{font-size:13px;color:#c9b995}
+input[type=text],textarea{width:100%;padding:8px;background:#191008;color:#f3ecdf;border:1px solid #4a3517;border-radius:7px;font-size:15px;outline:none}
+input[type=text]:focus,textarea:focus{border-color:#e8a33d}
+textarea{min-height:90px}
+button{background:#e8a33d;color:#241a0c;border:0;border-radius:7px;padding:9px 16px;font-weight:bold;cursor:pointer;font-size:15px}
+button.sub{background:transparent;color:#d8c9a8;border:1px solid #6b5a40}
+button.sub:hover{border-color:#e8a33d;color:#f7ecd2}
+button.danger{background:#8c1d1d;color:#fff;margin-top:auto}
+.chk{display:flex;gap:16px;font-size:15px}
+#histModal{position:fixed;inset:0;background:rgba(0,0,0,.75);display:none;align-items:center;justify-content:center;z-index:20}
+#histBox{background:#241a10;border:1px solid #4a3517;border-radius:14px;padding:16px;width:min(720px,95vw);max-height:90vh;display:flex;flex-direction:column;gap:10px}
+#histList{overflow-y:auto;font-size:14px;line-height:1.5}
+.histRow{border-bottom:1px solid #4a3517;padding:7px 2px;word-break:break-word}
+.histRow .ht{color:#c9b995;font-size:12px}
+.histRow .hu{color:#6db3ff;font-weight:bold}
+@media(max-width:900px){#wrap{grid-template-columns:1fr;height:auto}#list{grid-template-columns:repeat(3,minmax(0,1fr));max-height:50vh}#right{height:72vh}#dBody{flex-direction:column}#plotWrap{width:100%;max-width:100%}#dSide{width:100%;min-width:0}}
+</style></head><body>
+<div id="banner"></div>
+<div id="wrap">
+ <div id="left">
+  <div id="authBar"></div>
+  <input id="search" type="text" placeholder="番号・名前・メモで検索">
+  <div id="listTitle">一覧から選ぶ</div>
+  <div id="resetArea"></div>
+  <div id="list"></div>
+ </div>
+ <div id="right"><div id="mapTitle">HIGHLANDS</div><div id="compass"><div class="n">N</div><div class="ring"><div class="arrow"></div></div></div><svg id="hexmap" viewBox="0 0 750 744" preserveAspectRatio="xMidYMid meet"></svg><div id="mapCaption">地図の六角形をタップすると、その土地の詳細が開く</div></div>
+</div>
+<div id="detail"><div id="detailBox">
+ <div id="dHead"><span id="dTitle"></span><span style="flex:1"></span><button class="sub" id="dClose">閉じる</button></div>
+ <div id="dBanner"></div>
+ <div id="dBody">
+  <div id="plotWrap"><img src="map-bg.png" alt=""></div>
+  <div id="dSide">
+   <label>土地の名前<input type="text" id="dName"></label>
+   <label>詳しい情報メモ<textarea id="dMemo"></textarea></label>
+   <div id="houseEdit" style="display:none;flex-direction:column;gap:8px">
+    <div class="chk"><label><input type="checkbox" id="hRaid"> レイド候補</label>
+    <label><input type="checkbox" id="hClan"> クランメンバー</label></div>
+    <label>住民の名前<input type="text" id="hResident"></label>
+    <label>この区画のメモ<textarea id="hNote" style="min-height:60px"></textarea></label>
+    <button class="danger" id="hDelete">家を消す</button>
+   </div>
+  </div>
+ </div>
+</div></div>
+<div id="histModal"><div id="histBox">
+ <div style="display:flex;align-items:center"><span style="font-weight:bold;font-size:17px">編集履歴</span><span style="flex:1"></span><button class="sub" id="histClose">閉じる</button></div>
+ <div id="histList">読み込み中…</div>
+</div></div>
+<script>
+const STAR=new Set([33,39,45,46]);
+const STAR_PLOTS=[9,10,12,13,14,15,16,17,19,20];
+// ゲーム内マップ（image-d46fdf21.png）の中心位置から測り直した配置。
+// [列,行]。行ごとに半マスずれる。行構成:
+//   1 / 2-9 / 10-15,バッグ,16 / 17,フラスコ,植物,18-21 /
+//   22-25,植物,弾薬,26 / 27,28,テント,倉庫,29-31 /
+//   32,33,倉庫下2マス,34-36 / 37,38,箱,星,39-43 /
+//   44-49 / 50,フラスコ,51
+// 星施設[3,7]の隣接マスが星拠点33(左上)・39(右)・45(左下)・46(右下)。
+const POS={1:[3.5,0],
+2:[1,1],3:[2,1],4:[3,1],5:[4,1],6:[5,1],7:[6,1],8:[7,1],9:[8,1],
+10:[.5,2],11:[1.5,2],12:[2.5,2],13:[3.5,2],14:[4.5,2],15:[5.5,2],16:[7.5,2],
+17:[1,3],18:[4,3],19:[5,3],20:[6,3],21:[7,3],
+22:[1.5,4],23:[2.5,4],24:[3.5,4],25:[4.5,4],26:[7.5,4],
+27:[1,5],28:[2,5],29:[5,5],30:[6,5],31:[7,5],
+32:[1.5,6],33:[2.5,6],34:[5.5,6],35:[6.5,6],36:[7.5,6],
+37:[0,7],38:[1,7],39:[4,7],40:[5,7],41:[6,7],42:[7,7],43:[8,7],
+44:[1.5,8],45:[2.5,8],46:[3.5,8],47:[4.5,8],48:[5.5,8],49:[6.5,8],
+50:[2,9],51:[4,9]};
+const FAC=[[6.5,2,'bag'],[2,3,'flask'],[3,3,'plant'],[5.5,4,'plant'],[6.5,4,'ammo'],
+[3,5,'tent'],[2,7,'box'],[3,7,'star'],[3,9,'flask']];
+// 倉庫エリアは3マス（テントの右1マス＋その下2マス）。29のマスは含めない
+const WH_CELLS=[[4,5],[3.5,6],[4.5,6]];
+const PLOTS={1:[63.4,31.0],2:[70.4,31.7],3:[60.9,19.1],4:[67.8,19.5],5:[77.0,22.0],6:[80.7,30.5],
+7:[81.5,38.9],8:[43.3,22.2],9:[28.0,17.5],10:[17.7,20.0],11:[13.2,29.6],12:[25.9,26.7],
+13:[30.2,30.6],14:[25.4,40.6],15:[15.8,36.3],16:[13.4,42.1],17:[16.7,52.9],18:[24.5,63.7],
+19:[20.1,68.6],20:[16.7,74.6],21:[28.4,78.7],22:[33.4,72.5],23:[75.9,56.5],24:[74.9,64.6],
+25:[85.1,59.4],26:[85.2,67.5],27:[63.4,74.6],28:[68.6,85.9],29:[75.5,83.6],30:[41.5,83.1],
+31:[56.2,29.5]};
+const PLOT_ROT={1:10,2:10,3:0,4:0,5:25,6:0,7:15,8:0,9:-25,10:-30,11:0,12:-20,13:-25,14:-20,
+15:-15,16:-20,17:15,18:-30,19:-30,20:-15,21:-30,22:-25,23:-15,24:0,25:-15,26:0,27:-15,
+28:-25,29:-35,30:15,31:15};
+const CHEST='<svg class="chest" viewBox="0 0 24 24"><rect x="2" y="9" width="20" height="11" rx="2" fill="#f5c542" stroke="#5a3a00" stroke-width="1.6"/><path d="M2 9a10 7 0 0 1 20 0z" fill="#ffd970" stroke="#5a3a00" stroke-width="1.6"/><rect x="10" y="11" width="4" height="5" fill="#5a3a00"/></svg>';
+let DATA={settlements:{}};
+let cur=null,selPlot=null,alertName='',registerInfo=null;
+const $=id=>document.getElementById(id);
+const esc=s=>String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function S(n){return DATA.settlements[n]||{name:'',memo:'',houses:{}}}
+function ensureS(n){if(!DATA.settlements[n])DATA.settlements[n]={name:'',memo:'',houses:{}};return DATA.settlements[n]}
+let token=localStorage.getItem('mapSession')||'';
+let me=null;
+try{me=JSON.parse(localStorage.getItem('mapUser')||'null')}catch(e){}
+function renderAuth(){
+ const bar=$('authBar');
+ if(me){
+  bar.innerHTML=(me.avatar?'<img src="'+esc(me.avatar)+'" alt="">':'')
+   +'<span>'+esc(me.display_name||me.username)+'</span>'
+   +'<button class="sub" id="histBtn">履歴</button>'
+   +'<button class="sub" id="logoutBtn">ログアウト</button>';
+  $('logoutBtn').onclick=async()=>{
+   try{await fetch('api/logout',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:token})})}catch(e){}
+   token='';me=null;localStorage.removeItem('mapSession');localStorage.removeItem('mapUser');renderAuth();
+  };
+ }else{
+  bar.innerHTML='<button class="sub" id="histBtn">履歴</button>'
+   +'<button class="sub" id="loginBtn">Discordでログイン</button>';
+  $('loginBtn').onclick=()=>{
+   location.href='auth/login?next='+encodeURIComponent(location.search||'');
+  };
+ }
+ $('histBtn').onclick=openHistory;
+}
+async function openHistory(){
+ $('histModal').style.display='flex';
+ $('histList').textContent='読み込み中…';
+ try{
+  const r=await fetch('api/history?limit=100');
+  const j=await r.json();
+  const rows=j.history||[];
+  $('histList').innerHTML=rows.length?rows.map(e=>
+   '<div class="histRow"><span class="ht">'+esc((e.time||'').replace('T',' ').slice(0,16))+'</span> '
+   +'<span class="hu">'+esc(e.user_name||'')+'</span> '+esc(e.summary||'')+'</div>').join('')
+   :'まだ履歴が無いよ。';
+ }catch(e){$('histList').textContent='履歴を読み込めなかった。'}
+}
+$('histClose').onclick=()=>{$('histModal').style.display='none'};
+$('histModal').addEventListener('click',e=>{if(e.target===$('histModal'))$('histModal').style.display='none'});
+function requireAuth(action){
+ if(token&&me){action();return}
+ if(confirm('編集にはDiscordログインが必要だよ。ログイン画面へ行く？')){
+  location.href='auth/login?next='+encodeURIComponent(location.search||'');
+ }
+}
+async function checkSession(){
+ // OAuthコールバックから戻った直後はURLの#にトークンが入っている
+ if(location.hash&&location.hash.indexOf('token=')>=0){
+  const h=new URLSearchParams(location.hash.slice(1));
+  if(h.get('token')){
+   token=h.get('token');localStorage.setItem('mapSession',token);
+  }
+  history.replaceState(null,'',location.pathname+location.search);
+ }
+ if(!token){me=null;renderAuth();return}
+ try{
+  const r=await fetch('api/session',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:token})});
+  const j=await r.json().catch(()=>({}));
+  if(j.ok&&j.user){me=j.user;localStorage.setItem('mapUser',JSON.stringify(me))}
+  else{token='';me=null;localStorage.removeItem('mapSession');localStorage.removeItem('mapUser')}
+ }catch(e){}
+ renderAuth();
+}
+let saveTimer=null;
+function save(){
+ clearTimeout(saveTimer);
+ saveTimer=setTimeout(async()=>{
+  const r=await fetch('api/save',{method:'POST',headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({token:token,data:DATA})});
+  if(r.status===401){token='';me=null;localStorage.removeItem('mapSession');
+   localStorage.removeItem('mapUser');renderAuth();
+   alert('ログインが切れてるよ。もう一度Discordでログインしてね。');}
+ },250);
+}
+// 正六角形（pointy-top）: 半径r=48、幅=√3×r、高さ=2r。
+// 横間隔=幅、縦間隔=1.5×r、行ごとに半マスずらすと隙間なく辺を共有できる。
+const HEX_R=48,HEX_W=Math.sqrt(3)*HEX_R,HEX_H=2*HEX_R;
+const hexX=col=>42+col*HEX_W,hexY=row=>HEX_R+row*1.5*HEX_R;
+function hexPoints(cx,cy){const w=HEX_W/2,h=HEX_H/2;
+ return [[0,-h],[w,-h/2],[w,h/2],[0,h],[-w,h/2],[-w,-h/2]]
+  .map(([dx,dy])=>(cx+dx).toFixed(1)+','+(cy+dy).toFixed(1)).join(' ')}
+
+function facIcon(kind,cx,cy,scale){
+ const w='#f5f0e0',d='#3a3226',ln='fill="none" stroke="'+w+'" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"';
+ let inner='';
+ if(kind==='bag')inner='<path d="M-6,-8 a6,5 0 0 1 12,0" '+ln+'/>'
+  +'<rect x="-15" y="-8" width="30" height="21" rx="4" '+ln+'/>'
+  +'<path d="M-15,-1 h30" '+ln+'/><rect x="-3.5" y="-4" width="7" height="6" rx="1" fill="'+w+'"/>';
+ else if(kind==='flask')inner='<path d="M-4,-16 h8 M-2.5,-16 v8 l-10,16 a3,3 0 0 0 2.5,4.5 h20 A3,3 0 0 0 12.5,8 L2.5,-8 v-8" '+ln+'/>';
+ else if(kind==='plant')inner='<path d="M0,15 V-1" '+ln+'/>'
+  +'<path d="M0,-3 C-12,-3 -16,-10 -16,-16 C-7,-16 -1,-11 0,-3Z" '+ln+'/>'
+  +'<path d="M0,-7 C2,-16 8,-20 16,-20 C16,-11 9,-6 0,-7Z" '+ln+'/>';
+ else if(kind==='tent')inner='<path d="M0,-15 L18,12 H-18Z" '+ln+'/>'
+  +'<path d="M0,-3 L7,12 H-7Z" '+ln+'/>';
+ else if(kind==='box')inner='<rect x="-13" y="-13" width="26" height="26" '+ln+'/>'
+  +'<path d="M-13,-13 L13,13 M13,-13 L-13,13" '+ln+'/>';
+ else if(kind==='ammo')inner=[-8,8].map(x=>'<path d="M'+(x-4)+',14 V-5 L'+x+',-16 L'+(x+4)+',-5 V14Z" '+ln+'/>'
+  +'<path d="M'+(x-4)+',6 h8" '+ln+'/>').join('');
+ else if(kind==='star'){let pts='';for(let i=0;i<10;i++){const a=-Math.PI/2+i*Math.PI/5,rr=i%2?7:17;
+   pts+=(rr*Math.cos(a)).toFixed(1)+','+(rr*Math.sin(a)).toFixed(1)+' ';}
+  inner='<polygon points="'+pts+'" fill="'+w+'"/>';}
+ else if(kind==='warehouse')inner='<path d="M-32,15 V-4 L0,-19 L32,-4 V15Z" fill="#f5f0e0"/>'
+  +'<path d="M-32,-4 L0,-19 L32,-4 L24,-4 L0,-13 L-24,-4Z" fill="#d8c9a8"/>'
+  +'<rect x="8" y="1" width="13" height="14" fill="#3a3226"/>';
+ return '<g transform="translate('+cx+','+cy+') scale('+scale+')" pointer-events="none">'+inner+'</g>';
+}
+function render(){
+ const q=$('search').value.trim().toLowerCase();
+ $('resetArea').innerHTML=($('search').value.trim()==='RESET-ALL')
+  ?'<button class="danger" id="resetBtn" style="width:100%">全部リセット</button>':'';
+ const rb=$('resetBtn');if(rb)rb.onclick=()=>requireAuth(async()=>{
+  if(!confirm('全部リセットする？土地の名前・メモ・家が全部消えて、元に戻せないよ。'))return;
+  const r=await fetch('api/reset',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:token})});
+  if(r.ok){DATA={settlements:{}};$('search').value='';closeDetail();render()}
+ });
+ let html='';
+ for(let n=1;n<=51;n++){
+  const s=S(n),houses=Object.values(s.houses||{});
+  const residents=houses.filter(h=>h.resident).map(h=>h.resident);
+  const raid=houses.some(h=>h.raid);
+  const hay=(n+' '+(s.name||'')+' '+(s.memo||'')+' '+residents.join(' ')+(raid?' レイド候補':'')).toLowerCase();
+  if(q&&q!=='reset-all'&&!hay.includes(q))continue;
+  const body=s.memo?'<div class="memo">'+esc(s.memo)+'</div>'
+   :(residents.length?'<div class="res">'+esc(residents.join('\n'))+'</div>':'');
+  html+='<div class="tile" data-n="'+n+'"><div class="num">'+n+(s.name?' '+esc(s.name):'')+'</div>'
+   +body+(raid?CHEST:'')+'</div>';
+ }
+ $('list').innerHTML=html;
+ document.querySelectorAll('.tile').forEach(t=>{
+  const n=+t.dataset.n;
+  t.onclick=()=>openDetail(n);
+  t.onmouseenter=()=>hl(n,true);t.onmouseleave=()=>hl(n,false);
+ });
+ let svg='';
+ for(const[col,row]of WH_CELLS){
+  svg+='<polygon class="hex facHex" points="'+hexPoints(hexX(col),hexY(row))+'"/>';
+ }
+ svg+=facIcon('warehouse',hexX(4),hexY(5.67),0.85);
+ for(const[col,row,mark]of FAC){
+  svg+='<polygon class="hex facHex" points="'+hexPoints(hexX(col),hexY(row))+'"/>';
+  svg+=facIcon(mark,hexX(col),hexY(row),1);
+ }
+ let hexLabels='';
+ for(let n=1;n<=51;n++){
+  const[col,row]=POS[n],cx=hexX(col),cy=hexY(row),s=S(n);
+  const raid=Object.values(s.houses||{}).some(h=>h.raid);
+  svg+='<polygon class="hex'+(STAR.has(n)?' star':'')+'" data-n="'+n+'" points="'+hexPoints(cx,cy)+'"/>';
+  hexLabels+='<text class="hexnum" x="'+cx+'" y="'+(cy+6)+'">'+n+'</text>';
+  if(raid)hexLabels+='<g transform="translate('+(cx+14)+','+(cy-34)+') scale(.9)">'
+   +'<rect x="2" y="9" width="20" height="11" rx="2" fill="#f5c542" stroke="#5a3a00" stroke-width="1.6"/>'
+   +'<path d="M2 9a10 7 0 0 1 20 0z" fill="#ffd970" stroke="#5a3a00" stroke-width="1.6"/>'
+   +'<rect x="10" y="11" width="4" height="5" fill="#5a3a00"/></g>';
+ }
+ svg+=hexLabels;
+ $('hexmap').innerHTML=svg;
+ document.querySelectorAll('#hexmap .hex[data-n]').forEach(h=>{
+  const n=+h.dataset.n;
+  h.onclick=()=>openDetail(n);
+  h.onmouseenter=()=>hl(n,true);h.onmouseleave=()=>hl(n,false);
+ });
+}
+function hl(n,on){
+ document.querySelectorAll('.tile[data-n="'+n+'"],#hexmap .hex[data-n="'+n+'"]')
+  .forEach(e=>e.classList.toggle('hl',on));
+ if(on){const t=document.querySelector('.tile[data-n="'+n+'"]');
+  if(t)t.scrollIntoView({block:'nearest'})}
+}
+function openDetail(n){
+ cur=n;selPlot=null;
+ const s=S(n);
+ $('dTitle').textContent=n;
+ $('dName').value=s.name||'';$('dMemo').value=s.memo||'';
+ $('detail').style.display='flex';
+ renderPlots();renderHouseEdit();
+}
+function closeDetail(){$('detail').style.display='none';cur=null;selPlot=null;
+ $('dBanner').style.display='none';alertName='';registerInfo=null}
+$('dClose').onclick=closeDetail;
+$('detail').addEventListener('click',e=>{if(e.target===$('detail'))closeDetail()});
+function renderPlots(){
+ const wrap=$('plotWrap');
+ wrap.querySelectorAll('.plot').forEach(e=>e.remove());
+ const s=S(cur);
+ const plots=STAR.has(cur)?STAR_PLOTS:Object.keys(PLOTS).map(Number);
+ for(const p of plots){
+  const[x,y]=PLOTS[p],h=(s.houses||{})[p];
+  const b=document.createElement('button');
+  b.className='plot'+(h?' house':'')+(h&&h.clan?' clan':'')+(p===selPlot?' sel':'')
+   +(h&&alertName&&h.resident===alertName?' alert':'');
+  b.style.left=x+'%';b.style.top=y+'%';
+  b.style.transform='translate(-50%,-50%) rotate('+(PLOT_ROT[p]||0)+'deg)';
+  b.innerHTML=p+(h&&h.raid?CHEST:'');
+  b.onclick=()=>plotClick(p);
+  wrap.appendChild(b);
+ }
+}
+function plotClick(p){
+ const s=S(cur),h=(s.houses||{})[p];
+ if(h){selPlot=p;renderPlots();renderHouseEdit();return}
+ requireAuth(()=>{
+  const st=ensureS(cur);
+  st.houses[p]={raid:false,clan:!!registerInfo,
+   resident:registerInfo?registerInfo.name:'',
+   note:registerInfo&&registerInfo.place?registerInfo.place:''};
+  selPlot=p;
+  if(registerInfo){registerInfo=null;$('dBanner').textContent='登録したよ';
+   $('dBanner').style.display='block'}
+  save();render();renderPlots();renderHouseEdit();
+ });
+}
+function renderHouseEdit(){
+ const s=S(cur),h=selPlot?(s.houses||{})[selPlot]:null;
+ $('houseEdit').style.display=h?'flex':'none';
+ if(!h)return;
+ $('hRaid').checked=!!h.raid;$('hClan').checked=!!h.clan;
+ $('hResident').value=h.resident||'';$('hNote').value=h.note||'';
+}
+function houseChanged(){
+ const h=(S(cur).houses||{})[selPlot];if(!h)return;
+ requireAuth(()=>{
+  h.raid=$('hRaid').checked;h.clan=$('hClan').checked;
+  h.resident=$('hResident').value.trim();h.note=$('hNote').value;
+  save();render();renderPlots();
+ });
+}
+['hRaid','hClan','hResident','hNote'].forEach(id=>$(id).addEventListener('change',houseChanged));
+$('hDelete').onclick=()=>{
+ const h=(S(cur).houses||{})[selPlot];if(!h)return;
+ requireAuth(()=>{
+  const msg=h.note||h.resident?'この家を消す？メモも一緒に消えるよ。':'この家を消す？';
+  if(!confirm(msg))return;
+  delete ensureS(cur).houses[selPlot];selPlot=null;
+  save();render();renderPlots();renderHouseEdit();
+ });
+};
+function landChanged(){
+ requireAuth(()=>{
+  const st=ensureS(cur);
+  st.name=$('dName').value.trim();st.memo=$('dMemo').value;
+  save();render();
+ });
+}
+$('dName').addEventListener('change',landChanged);
+$('dMemo').addEventListener('change',landChanged);
+$('search').addEventListener('input',render);
+async function init(){
+ await checkSession();
+ try{const r=await fetch('api/data');DATA=await r.json()}catch(e){}
+ if(!DATA.settlements)DATA={settlements:{}};
+ render();
+ const q=new URLSearchParams(location.search);
+ const district=q.get('district'),settlement=parseInt(q.get('settlement'),10);
+ const name=q.get('name')||'',place=q.get('place')||'';
+ if(q.get('help')==='1'||q.get('register')==='1'){
+  if(district&&district!=='Highlands'){
+   $('banner').style.display='block';
+   $('banner').textContent='このマップはHighlands専用だよ（'+district+' No.'+(settlement||'?')+'）';
+   return;
+  }
+  if(settlement>=1&&settlement<=51){
+   openDetail(settlement);
+   if(q.get('help')==='1'){
+    alertName=name;
+    $('dBanner').textContent=(name?name+'さんが':'')+'レイドされてる！ Highlands No.'+settlement+(place?' / '+place:'');
+    $('dBanner').style.display='block';
+    const houses=S(settlement).houses||{};
+    for(const p in houses)if(houses[p].resident===name&&name)selPlot=+p;
+    renderPlots();renderHouseEdit();
+   }else{
+    registerInfo={name:name,place:place};
+    $('dBanner').textContent='自分の家の区画をタップしてね';
+    $('dBanner').style.display='block';
+   }
+  }
+ }
+}
+init();
+</script></body></html>
+"""
+
+
+def _map_json(obj, status=200):
+    from aiohttp import web
+    return web.json_response(obj, status=status)
+
+
+async def _map_index(request):
+    from aiohttp import web
+    return web.Response(text=MAP_HTML, content_type="text/html", charset="utf-8")
+
+
+async def _map_bg(request):
+    from aiohttp import web
+    if os.path.exists(MAP_BG_PATH):
+        return web.FileResponse(MAP_BG_PATH)
+    return web.Response(status=404, text="map-bg.png が無いよ")
+
+
+async def _map_api_data(request):
+    return _map_json(MAP_DATA)
+
+
+def _map_session_user(body):
+    if not isinstance(body, dict):
+        return None
+    token = body.get("token")
+    if not token:
+        return None
+    return MAP_SESSIONS.get(str(token))
+
+
+def _map_page(title, body_html, status=200):
+    from aiohttp import web
+    html = ("<!DOCTYPE html><html lang=\"ja\"><head><meta charset=\"utf-8\">"
+            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+            "<title>" + title + "</title></head>"
+            "<body style=\"background:#1f1f1f;color:#f3ecdf;font-family:sans-serif;padding:24px\">"
+            + body_html + "</body></html>")
+    return web.Response(text=html, content_type="text/html", charset="utf-8", status=status)
+
+
+async def _map_auth_login(request):
+    from aiohttp import web
+    if not _map_env("DISCORD_CLIENT_SECRET"):
+        return _map_page("ログイン設定が必要",
+            "<h2>Discordログインの設定がまだだよ</h2>"
+            "<p>サーバー側に DISCORD_CLIENT_SECRET が設定されていないため、ログインできないよ。"
+            "管理者に設定をお願いしてね。閲覧はそのままできるよ。</p>"
+            "<p><a href=\"/\" style=\"color:#e8a33d\">マップに戻る</a></p>", status=503)
+    state = _secrets.token_urlsafe(24)
+    nxt = request.query.get("next") or ""
+    if not nxt.startswith("?"):
+        nxt = ""
+    _oauth_states[state] = {"next": nxt, "exp": _time.time() + 600}
+    params = {
+        "client_id": _map_client_id(),
+        "redirect_uri": _map_base_url() + "/auth/callback",
+        "response_type": "code",
+        "scope": "identify guilds",
+        "state": state,
+    }
+    raise web.HTTPFound(_DISCORD_API + "/oauth2/authorize?" + _urlparse.urlencode(params))
+
+
+async def _map_auth_callback(request):
+    from aiohttp import web, ClientSession
+    code = request.query.get("code") or ""
+    state = request.query.get("state") or ""
+    saved = _oauth_states.pop(state, None)
+    if not code or not saved or saved["exp"] < _time.time():
+        return _map_page("ログイン失敗",
+            "<h2>ログインに失敗したよ</h2><p>もう一度試してね。</p>"
+            "<p><a href=\"/\" style=\"color:#e8a33d\">マップに戻る</a></p>", status=400)
+    secret = _map_env("DISCORD_CLIENT_SECRET")
+    if not secret:
+        return _map_page("ログイン設定が必要",
+            "<h2>Discordログインの設定がまだだよ</h2>"
+            "<p>サーバー側に DISCORD_CLIENT_SECRET が設定されていないよ。</p>"
+            "<p><a href=\"/\" style=\"color:#e8a33d\">マップに戻る</a></p>", status=503)
+    try:
+        async with ClientSession() as http:
+            async with http.post(_DISCORD_API + "/oauth2/token", data={
+                "client_id": _map_client_id(),
+                "client_secret": secret,
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": _map_base_url() + "/auth/callback",
+            }) as resp:
+                tok = await resp.json()
+            access = tok.get("access_token")
+            if not access:
+                raise RuntimeError("token exchange failed")
+            headers = {"Authorization": "Bearer " + access}
+            async with http.get(_DISCORD_API + "/users/@me", headers=headers) as resp:
+                me = await resp.json()
+            guild_id = _map_env("MAP_GUILD_ID")
+            if guild_id:
+                async with http.get(_DISCORD_API + "/users/@me/guilds", headers=headers) as resp:
+                    guilds = await resp.json()
+                if not any(str(g.get("id")) == guild_id for g in guilds if isinstance(g, dict)):
+                    return _map_page("編集できないよ",
+                        "<h2>クランのDiscordサーバーのメンバーだけ編集できるよ</h2>"
+                        "<p>メンバーになってから、もう一度ログインしてね。閲覧はそのままできるよ。</p>"
+                        "<p><a href=\"/\" style=\"color:#e8a33d\">マップに戻る</a></p>", status=403)
+    except Exception:
+        traceback.print_exc()
+        return _map_page("ログイン失敗",
+            "<h2>ログインに失敗したよ</h2><p>時間をおいてもう一度試してね。</p>"
+            "<p><a href=\"/\" style=\"color:#e8a33d\">マップに戻る</a></p>", status=502)
+    avatar = ""
+    if me.get("avatar"):
+        avatar = "https://cdn.discordapp.com/avatars/%s/%s.png" % (me["id"], me["avatar"])
+    user = {
+        "id": str(me.get("id") or ""),
+        "username": me.get("username") or "",
+        "display_name": me.get("global_name") or me.get("username") or "",
+        "avatar": avatar,
+    }
+    token = _secrets.token_urlsafe(32)
+    MAP_SESSIONS[token] = user
+    _save_map_sessions()
+    nxt = saved.get("next") or ""
+    raise web.HTTPFound("/" + nxt + "#token=" + _urlparse.quote(token))
+
+
+async def _map_api_session(request):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    user = _map_session_user(body)
+    if not user:
+        return _map_json({"ok": False}, status=401)
+    return _map_json({"ok": True, "user": user})
+
+
+async def _map_api_logout(request):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    token = str(body.get("token") or "")
+    if token in MAP_SESSIONS:
+        del MAP_SESSIONS[token]
+        _save_map_sessions()
+    return _map_json({"ok": True})
+
+
+async def _map_api_history(request):
+    try:
+        limit = max(1, min(500, int(request.query.get("limit") or 100)))
+    except ValueError:
+        limit = 100
+    rows = []
+    if os.path.exists(MAP_LOG_PATH):
+        try:
+            with open(MAP_LOG_PATH, "r", encoding="utf-8") as f:
+                lines = f.readlines()
+            for line in lines[-limit:]:
+                try:
+                    rows.append(json.loads(line))
+                except Exception:
+                    continue
+        except Exception:
+            traceback.print_exc()
+    rows.reverse()
+    return _map_json({"ok": True, "history": rows})
+
+
+async def _map_api_save(request):
+    global MAP_DATA
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    user = _map_session_user(body)
+    if not user:
+        return _map_json({"ok": False, "error": "編集にはDiscordログインが必要だよ。"}, status=401)
+    new_data = _sanitize_map_data(body.get("data"))
+    summary = _map_diff_summary(MAP_DATA, new_data)
+    MAP_DATA = new_data
+    _save_map_data()
+    _map_log(user, "save", summary)
+    return _map_json({"ok": True})
+
+
+async def _map_api_reset(request):
+    global MAP_DATA
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    user = _map_session_user(body)
+    if not user:
+        return _map_json({"ok": False, "error": "編集にはDiscordログインが必要だよ。"}, status=401)
+    MAP_DATA = {"settlements": {}}
+    _save_map_data()
+    _map_log(user, "reset", "全部リセット")
+    return _map_json({"ok": True})
+
+
+_map_server_started = False
+
+
+async def start_map_server():
+    global _map_server_started
+    if _map_server_started:
+        return
+    _map_server_started = True
+    try:
+        from aiohttp import web
+        app = web.Application()
+        app.router.add_get("/", _map_index)
+        app.router.add_get("/map-bg.png", _map_bg)
+        app.router.add_get("/api/data", _map_api_data)
+        app.router.add_get("/auth/login", _map_auth_login)
+        app.router.add_get("/auth/callback", _map_auth_callback)
+        app.router.add_post("/api/session", _map_api_session)
+        app.router.add_post("/api/logout", _map_api_logout)
+        app.router.add_get("/api/history", _map_api_history)
+        app.router.add_post("/api/save", _map_api_save)
+        app.router.add_post("/api/reset", _map_api_reset)
+        port = int(os.environ.get("PORT") or 9217)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "0.0.0.0", port)
+        await site.start()
+        print(f"土地マップWebサーバー起動: http://0.0.0.0:{port}/ （ブラウザではサーバーのアドレス:{port} を開く）", flush=True)
+    except Exception:
+        print("土地マップWebサーバーの起動に失敗したよ（Botはそのまま動く）:", flush=True)
+        traceback.print_exc()
+
+
+
+def get_token():
+    token = os.environ.get("DISCORD_TOKEN", "").strip()
+    if token:
+        return token
+    env_path = os.path.join(BASE, ".env")
+    if os.path.exists(env_path):
+        with open(env_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith("DISCORD_TOKEN="):
+                    token = line.split("=", 1)[1].strip().strip('"').strip("'")
+                    if token:
+                        return token
+    if os.path.exists(TOKEN_PATH):
+        with open(TOKEN_PATH, "r", encoding="utf-8") as f:
+            token = f.read().strip()
+        if token:
+            return token
+    print("Discord Botのトークンを貼ってEnterを押してね。")
+    print("（トークンは token.txt に保存される。誰にも見せないこと）")
+    token = input("Token: ").strip()
+    if token:
+        with open(TOKEN_PATH, "w", encoding="utf-8") as f:
+            f.write(token)
+    return token
+
+
+if __name__ == "__main__":
+    token = get_token()
+    if not token:
+        print("トークンが空だよ。README.txt を見てね。")
+        sys.exit(1)
+    try:
+        bot.run(token)
+    except discord.LoginFailure:
+        print("トークンが違うみたい。token.txt を消して、もう一度貼り直してね。", flush=True)
+        sys.exit(1)
+    except discord.PrivilegedIntentsRequired:
+        print("エラー: メッセージコンテンツインテントがOFFだよ。Developer Portal > Bot > 特権ゲートウェイインテント > メッセージコンテンツインテントをONにしてね。", flush=True)
+        sys.exit(1)
+    except Exception:
+        traceback.print_exc()
+        sys.exit(1)
