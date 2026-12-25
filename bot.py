@@ -1004,6 +1004,18 @@ MAP_BG_PATH = os.path.join(BASE, "map-bg.png")
 MAP_LOG_PATH = os.path.join(BASE, "map_log.jsonl")
 MAP_SESSIONS_PATH = os.path.join(BASE, "map_sessions.json")
 MAP_BANS_PATH = os.path.join(BASE, "map_bans.json")
+
+# 土地マップの更新履歴（機能追加・修正の記録。編集履歴とは別）。
+# 新しいものを先頭に追記する。履歴モーダルの「更新履歴」タブに表示される。
+CHANGELOG = [
+    {"date": "2026-12-25", "text": "土地マップ公開"},
+    {"date": "2026-12-25", "text": "Discordログインで編集・編集履歴"},
+    {"date": "2026-12-25", "text": "レイド通知クリックで詳細表示・家が赤く点滅"},
+    {"date": "2026-12-25", "text": "区画の向き・配置を実物に合わせて修正"},
+    {"date": "2026-12-25", "text": "未配置区画は点線表示"},
+    {"date": "2026-12-25", "text": "BAN機能（管理者パスワード制）"},
+]
+
 _DISCORD_API = "https://discord.com/api"
 _oauth_states = {}
 
@@ -1296,7 +1308,13 @@ button.danger{background:#8c1d1d;color:#fff;margin-top:auto}
 .chk{display:flex;gap:16px;font-size:15px}
 #histModal{position:fixed;inset:0;background:rgba(0,0,0,.75);display:none;align-items:center;justify-content:center;z-index:20}
 #histBox{background:#241a10;border:1px solid #4a3517;border-radius:14px;padding:16px;width:min(720px,95vw);max-height:90vh;display:flex;flex-direction:column;gap:10px}
-#histList{overflow-y:auto;font-size:14px;line-height:1.5}
+#histList,#changelogList{overflow-y:auto;font-size:14px;line-height:1.5}
+.histTabs{display:flex;gap:6px}
+.histTabs button{flex:1;padding:7px 10px;font-size:14px;border-radius:999px}
+.histTabs button.active{background:#e8a33d;color:#241a0c;border-color:#e8a33d;font-weight:bold}
+.clDate{font-weight:bold;color:#e8a33d;margin:12px 0 2px}
+.clDate:first-child{margin-top:0}
+.clRow{border-bottom:1px solid #4a3517;padding:7px 2px;word-break:break-word}
 .histRow{border-bottom:1px solid #4a3517;padding:7px 2px;word-break:break-word}
 .histRow .ht{color:#c9b995;font-size:12px}
 .histRow .hu{color:#6db3ff;font-weight:bold}
@@ -1338,13 +1356,17 @@ button.danger{background:#8c1d1d;color:#fff;margin-top:auto}
  </div>
 </div></div>
 <div id="histModal"><div id="histBox">
- <div style="display:flex;align-items:center"><span style="font-weight:bold;font-size:17px">編集履歴</span><span style="flex:1"></span><button class="sub" id="histClose">閉じる</button></div>
- <div style="display:flex;gap:6px;margin:8px 0"><input type="password" id="adminPw" placeholder="管理者パスワード" style="flex:1"><button class="sub" id="adminPwBtn">管理者</button></div>
+ <div style="display:flex;align-items:center"><span style="font-weight:bold;font-size:17px">履歴</span><span style="flex:1"></span><button class="sub" id="histClose">閉じる</button></div>
+ <div class="histTabs"><button class="sub active" id="tabEdit">編集履歴</button><button class="sub" id="tabChangelog">更新履歴</button></div>
+ <div id="adminRow" style="display:flex;gap:6px;margin:8px 0"><input type="password" id="adminPw" placeholder="管理者パスワード" style="flex:1"><button class="sub" id="adminPwBtn">管理者</button></div>
  <div id="histList">読み込み中…</div>
+ <div id="changelogList" style="display:none"></div>
 </div></div>
 <script>
 const STAR=new Set([33,39,45,46]);
 const STAR_PLOTS=[9,10,12,13,14,15,16,17,19,20];
+// 更新履歴。bot.py側のCHANGELOGリストが配信時にここへ埋め込まれる。
+const CHANGELOG=__CHANGELOG_JSON__;
 // ゲーム内マップ（image-d46fdf21.png）の中心位置から測り直した配置。
 // [列,行]。行ごとに半マスずれる。行構成:
 //   1 / 2-9 / 10-15,バッグ,16 / 17,フラスコ,植物,18-21 /
@@ -1408,8 +1430,27 @@ function renderAuth(){
  }
  $('histBtn').onclick=openHistory;
 }
+let histTab='edit';
+function renderChangelog(){
+ let html='',lastDate='';
+ (CHANGELOG||[]).forEach(e=>{
+  if(e.date!==lastDate){html+='<div class="clDate">'+esc(e.date)+'</div>';lastDate=e.date}
+  html+='<div class="clRow">・'+esc(e.text)+'</div>';
+ });
+ $('changelogList').innerHTML=html||'まだ更新履歴が無いよ。';
+}
+function setHistTab(tab){
+ histTab=tab;
+ $('tabEdit').classList.toggle('active',tab==='edit');
+ $('tabChangelog').classList.toggle('active',tab==='changelog');
+ $('histList').style.display=tab==='edit'?'':'none';
+ $('changelogList').style.display=tab==='changelog'?'':'none';
+ $('adminRow').style.display=tab==='edit'?'flex':'none';
+}
 async function openHistory(){
  $('histModal').style.display='flex';
+ renderChangelog();
+ setHistTab(histTab);
  $('histList').textContent='読み込み中…';
  try{
   const r=await fetch('api/history',{method:'POST',headers:{'Content-Type':'application/json'},
@@ -1453,6 +1494,8 @@ async function openHistory(){
   });
  }catch(e){$('histList').textContent='履歴を読み込めなかった。'}
 }
+$('tabEdit').onclick=()=>setHistTab('edit');
+$('tabChangelog').onclick=()=>setHistTab('changelog');
 $('histClose').onclick=()=>{$('histModal').style.display='none'};
 $('adminPw').value=localStorage.getItem('mapAdminPassword')||'';
 $('adminPwBtn').onclick=()=>{localStorage.setItem('mapAdminPassword',$('adminPw').value);openHistory()};
@@ -1714,7 +1757,9 @@ def _map_json(obj, status=200):
 
 async def _map_index(request):
     from aiohttp import web
-    return web.Response(text=MAP_HTML, content_type="text/html", charset="utf-8")
+    changelog_json = json.dumps(CHANGELOG, ensure_ascii=False).replace("</", "<\\/")
+    html = MAP_HTML.replace("__CHANGELOG_JSON__", changelog_json)
+    return web.Response(text=html, content_type="text/html", charset="utf-8")
 
 
 async def _map_bg(request):
@@ -1888,7 +1933,8 @@ async def _map_api_history(request):
     if is_admin:
         bans = [{"id": str(b.get("id") or k), "name": b.get("name") or ""}
                 for k, b in MAP_BANS.items() if isinstance(b, dict)]
-    return _map_json({"ok": True, "history": rows, "is_admin": is_admin, "bans": bans})
+    return _map_json({"ok": True, "history": rows, "changelog": CHANGELOG,
+                      "is_admin": is_admin, "bans": bans})
 
 
 async def _map_api_ban(request):
