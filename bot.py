@@ -1020,6 +1020,7 @@ CHANGELOG = [
     {"date": "2026-12-25", "text": "Highlands以外の通知・登録リンクは住所リストを開くように修正"},
     {"date": "2026-12-25", "text": "住所リストは同じ名前だと古い登録を自動で削除（1件だけ残る）"},
     {"date": "2026-12-25", "text": "アプリ・通知リンクで開いた後リロードするとホームに戻るように修正"},
+    {"date": "2026-12-25", "text": "住所リストの並びをLvごとのグループ＋地区名順に変更"},
 ]
 
 _DISCORD_API = "https://discord.com/api"
@@ -1625,6 +1626,8 @@ $('histModal').addEventListener('click',e=>{if(e.target===$('histModal'))$('hist
 // Lv1/Lv2地区分は手動登録（サーバーのmap_addresses.json）を表示する。
 const DISTRICT_ORDER=['Highlands','Rivertown','Fallrock','El Peso',
  'Dustbowl','Redstone','Fairfield','Rustvale','Loneford','Cascadas'];
+const DISTRICT_LEVEL={Highlands:3,Rivertown:2,Fallrock:2,'El Peso':2,
+ Dustbowl:1,Redstone:1,Fairfield:1,Rustvale:1,Loneford:1,Cascadas:1};
 let ADDRESSES=[],editingAddrId=null,addrHighlight=null;
 function addrRows(){
  const rows=[];
@@ -1645,17 +1648,20 @@ function addrRows(){
  }
  for(const a of ADDRESSES)rows.push({district:a.district,settlement:a.settlement,
   name:a.name,place:a.place||'',manual:true,id:a.id});
- rows.sort((x,y)=>DISTRICT_ORDER.indexOf(x.district)-DISTRICT_ORDER.indexOf(y.district)
+ // Lv3→Lv2→Lv1のグループ内で、地区名のアルファベット順→土地No.順
+ rows.sort((x,y)=>(DISTRICT_LEVEL[y.district]||0)-(DISTRICT_LEVEL[x.district]||0)
+  ||String(x.district).localeCompare(String(y.district),'en')
   ||x.settlement-y.settlement||String(x.name).localeCompare(String(y.name),'ja'));
  return rows;
 }
 function renderAddresses(){
  const q=$('addrSearch').value.trim().toLowerCase();
- let html='',lastDistrict='';
+ let html='',lastLevel=null;
  for(const r of addrRows()){
   const hay=(r.name+' '+r.district+' '+r.settlement+' '+r.place).toLowerCase();
   if(q&&!hay.includes(q))continue;
-  if(r.district!==lastDistrict){html+='<div class="addrHead">'+esc(r.district)+'</div>';lastDistrict=r.district}
+  const level=DISTRICT_LEVEL[r.district]||0;
+  if(level!==lastLevel){html+='<div class="addrHead">Lv'+level+'</div>';lastLevel=level}
   const clickable=r.district==='Highlands';
   const hl=addrHighlight&&r.district===addrHighlight.district&&r.settlement===addrHighlight.settlement
    &&(!addrHighlight.name||String(r.name).trim().toLowerCase()===addrHighlight.name.trim().toLowerCase());
