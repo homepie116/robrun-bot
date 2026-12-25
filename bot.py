@@ -1017,6 +1017,7 @@ CHANGELOG = [
     {"date": "2026-12-25", "text": "BAN機能（管理者パスワード制）"},
     {"date": "2026-12-25", "text": "住所リスト追加（Lv1/Lv2地区も登録可能）"},
     {"date": "2026-12-25", "text": "アプリから住所リストへ直接登録（Highlandsも登録可能）"},
+    {"date": "2026-12-25", "text": "Highlands以外の通知・登録リンクは住所リストを開くように修正"},
 ]
 
 _DISCORD_API = "https://discord.com/api"
@@ -1398,6 +1399,7 @@ button.danger{background:#8c1d1d;color:#fff;margin-top:auto}
 .addrRow{display:flex;align-items:center;gap:8px;border-bottom:1px solid #4a3517;padding:7px 2px;word-break:break-word}
 .addrRow.clickable{cursor:pointer}
 .addrRow.clickable:hover{background:rgba(232,163,61,.08)}
+.addrRow.hl{background:rgba(255,60,60,.22);outline:1px solid #ff5a5a;border-radius:6px}
 .addrRow .an{color:#6db3ff;font-weight:bold}
 .addrRow .ap{color:#c9b995;font-size:12px}
 .addrRow .sp{flex:1}
@@ -1617,7 +1619,7 @@ $('histModal').addEventListener('click',e=>{if(e.target===$('histModal'))$('hist
 // Lv1/Lv2地区分は手動登録（サーバーのmap_addresses.json）を表示する。
 const DISTRICT_ORDER=['Highlands','Rivertown','Fallrock','El Peso',
  'Dustbowl','Redstone','Fairfield','Rustvale','Loneford','Cascadas'];
-let ADDRESSES=[],editingAddrId=null;
+let ADDRESSES=[],editingAddrId=null,addrHighlight=null;
 function addrRows(){
  const rows=[];
  const manualKeys=new Set(ADDRESSES.map(a=>
@@ -1648,7 +1650,9 @@ function renderAddresses(){
   if(q&&!hay.includes(q))continue;
   if(r.district!==lastDistrict){html+='<div class="addrHead">'+esc(r.district)+'</div>';lastDistrict=r.district}
   const clickable=r.district==='Highlands';
-  html+='<div class="addrRow'+(clickable?' clickable':'')+'"'
+  const hl=addrHighlight&&r.district===addrHighlight.district&&r.settlement===addrHighlight.settlement
+   &&(!addrHighlight.name||String(r.name).trim().toLowerCase()===addrHighlight.name.trim().toLowerCase());
+  html+='<div class="addrRow'+(clickable?' clickable':'')+(hl?' hl':'')+'"'
    +(clickable?' data-land="'+r.settlement+'" data-resident="'+esc(r.name)+'"':'')+'>'
    +'<span class="an">'+esc(r.name)+'</span>'
    +'<span>'+esc(r.district)+' No.'+r.settlement+'</span>'
@@ -1991,9 +1995,22 @@ async function init(){
   return;
  }
  if(q.get('help')==='1'||q.get('register')==='1'){
-  if(district&&district!=='Highlands'){
-   $('banner').style.display='block';
-   $('banner').textContent='このマップはHighlands専用だよ（'+district+' No.'+(settlement||'?')+'）';
+  const dist=String(district||'').replace(/\s*-\s*Lv\d+\s*$/i,'').trim();
+  if(dist&&dist!=='Highlands'){
+   // Highlands以外は住所リストを開いて該当住所を表示（無ければ登録フォームに初期値）
+   addrHighlight={district:dist,settlement:settlement,name:name};
+   await openAddresses({district:dist,settlement:settlement||'',name:name,place:place});
+   const found=addrRows().some(r=>r.district===dist&&r.settlement===settlement
+    &&(!name||String(r.name).trim().toLowerCase()===name.trim().toLowerCase()));
+   if(q.get('help')==='1'){
+    showAddrMsg((name?name+'さんが':'')+'レイドされてる！ '+dist+' No.'+(settlement||'?')+(place?' / '+place:''),false);
+   }else if(found){
+    showAddrMsg('登録済みの住所だよ：'+name+'（'+dist+' No.'+settlement+'）');
+   }else{
+    showAddrMsg('下のフォームから住所を登録してね。',false);
+   }
+   const hlEl=document.querySelector('#addrList .addrRow.hl');
+   if(hlEl)hlEl.scrollIntoView({block:'center'});
    return;
   }
   if(settlement>=1&&settlement<=51){
