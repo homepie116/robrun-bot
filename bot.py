@@ -1620,6 +1620,10 @@ async def _map_api_data(request):
     return _map_json(MAP_DATA)
 
 
+async def _map_api_version(request):
+    return _map_json({"version": "2026-12-25-autoupdate-ok"})
+
+
 def _map_session_user(body):
     if not isinstance(body, dict):
         return None
@@ -1813,6 +1817,7 @@ async def start_map_server():
         app.router.add_get("/", _map_index)
         app.router.add_get("/map-bg.png", _map_bg)
         app.router.add_get("/api/data", _map_api_data)
+        app.router.add_get("/api/version", _map_api_version)
         app.router.add_get("/auth/login", _map_auth_login)
         app.router.add_get("/auth/callback", _map_auth_callback)
         app.router.add_post("/api/session", _map_api_session)
