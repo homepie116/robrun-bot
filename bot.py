@@ -1010,6 +1010,7 @@ MAP_ADDRESSES_PATH = os.path.join(BASE, "map_addresses.json")
 # 新しいものを先頭に追記する。履歴モーダルの「更新履歴」タブに表示される。
 # date は "YYYY-MM-DD HH:MM" 形式で時刻まで書くこと（今後の追記も同様）。
 CHANGELOG = [
+    {"date": "2026-12-26 09:11", "text": "住所リストに手動登録したHighlandsの名前も土地一覧に表示されるように修正"},
     {"date": "2026-12-25 22:50", "text": "家に「日本人」チェック追加（日の丸マーク表示）"},
     {"date": "2026-12-25 21:37", "text": "家に「レイド済み」チェック追加（ドクロマーク表示）"},
     {"date": "2026-12-25 21:35", "text": "マップの六角形をタップしても詳細が開かないことがある問題を修正"},
@@ -1723,7 +1724,7 @@ function renderAddresses(){
     body:JSON.stringify({token:token,id:a.id})});
    if(!r.ok){const j=await r.json().catch(()=>({}));alert(j.error||'削除できなかった。');return}
    if(editingAddrId===a.id)clearAddrForm();
-   await loadAddresses();renderAddresses();
+   await loadAddresses();renderAddresses();render();
   });
  });
 }
@@ -1774,7 +1775,7 @@ async function autoRegisterAddress(prefill){
   if(!r.ok){showAddrMsg(j.error||'登録できなかった。',false);return}
   showAddrMsg('登録しました：'+j.address.name+'（'+j.address.district+' No.'+j.address.settlement+'）');
   clearAddrForm();
-  await loadAddresses();renderAddresses();
+  await loadAddresses();renderAddresses();render();
   // 再読み込みで二重に走らないようauto系パラメータを外す
   history.replaceState(null,'',location.pathname+'?address=1');
  }catch(e){showAddrMsg('登録できなかった。',false)}
@@ -1801,7 +1802,7 @@ $('addrSave').onclick=()=>{
     settlement:settlement,name:name,place:$('addrPlace').value.trim()})});
   if(!r.ok){const j=await r.json().catch(()=>({}));alert(j.error||'保存できなかった。');return}
   clearAddrForm();
-  await loadAddresses();renderAddresses();
+  await loadAddresses();renderAddresses();render();
  });
 };
 function requireAuth(action){
@@ -1889,6 +1890,12 @@ function render(){
  for(let n=1;n<=51;n++){
   const s=S(n),houses=Object.values(s.houses||{});
   const residents=houses.filter(h=>h.resident).map(h=>h.resident);
+  // 住所リストへ手動登録したHighlands分も一覧に出す（家が未配置でも名前が見える）
+  for(const a of ADDRESSES){
+   if(a.district==='Highlands'&&+a.settlement===n&&a.name
+    &&!residents.some(r=>String(r).trim().toLowerCase()===String(a.name).trim().toLowerCase()))
+    residents.push(a.name);
+  }
   const raid=houses.some(h=>h.raid);
   const raided=houses.some(h=>h.raided);
   const japanese=houses.some(h=>h.japanese);
@@ -2038,6 +2045,7 @@ async function init(){
  await checkSession();
  try{const r=await fetch('api/data');DATA=await r.json()}catch(e){}
  if(!DATA.settlements)DATA={settlements:{}};
+ await loadAddresses();
  render();
  const q=new URLSearchParams(location.search);
  const district=q.get('district'),settlement=parseInt(q.get('settlement'),10);
