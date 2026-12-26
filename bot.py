@@ -1010,6 +1010,7 @@ MAP_ADDRESSES_PATH = os.path.join(BASE, "map_addresses.json")
 # 新しいものを先頭に追記する。履歴モーダルの「更新履歴」タブに表示される。
 # date は "YYYY-MM-DD HH:MM" 形式で時刻まで書くこと（今後の追記も同様）。
 CHANGELOG = [
+    {"date": "2026-12-27 00:42", "text": "土地一覧はメモを上・住民名を下に両方表示するように修正"},
     {"date": "2026-12-26 09:11", "text": "住所リストに手動登録したHighlandsの名前も土地一覧に表示されるように修正"},
     {"date": "2026-12-25 22:50", "text": "家に「日本人」チェック追加（日の丸マーク表示）"},
     {"date": "2026-12-25 21:37", "text": "家に「レイド済み」チェック追加（ドクロマーク表示）"},
@@ -1344,7 +1345,8 @@ body{margin:0;background:#1b1b1d;color:#f3ecdf;font-family:"Yu Gothic UI","Hirag
 .tile:hover,.tile.hl{border-color:#e8a33d;background:linear-gradient(180deg,#3a2a14,#2b1f0e)}
 .tile .num{font-size:13px;color:#f7ecd2;font-weight:bold;margin-bottom:5px}
 .tile .memo{font-size:12px;line-height:1.4;color:#e8dcc2;white-space:pre-wrap;word-break:break-word;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
-.tile .res{color:#5ea8ff;font-size:12px;line-height:1.4;white-space:pre-wrap;word-break:break-word}
+.tile .memo.short{-webkit-line-clamp:2}
+.tile .res{color:#5ea8ff;font-size:12px;line-height:1.4;white-space:pre-wrap;word-break:break-word;margin-top:2px}
 .chest{position:absolute;top:6px;right:7px;width:19px;height:19px;filter:drop-shadow(0 0 3px rgba(0,0,0,.8))}
 .skull{position:absolute;top:6px;right:7px;width:19px;height:19px;filter:drop-shadow(0 0 3px rgba(0,0,0,.8));pointer-events:none}
 .tile .chest.shift{right:30px}
@@ -1901,8 +1903,9 @@ function render(){
   const japanese=houses.some(h=>h.japanese);
   const hay=(n+' '+(s.name||'')+' '+(s.memo||'')+' '+residents.join(' ')+(raid?' レイド候補':'')+(raided?' レイド済み':'')+(japanese?' 日本人':'')).toLowerCase();
   if(q&&q!=='reset-all'&&!hay.includes(q))continue;
-  const body=s.memo?'<div class="memo">'+esc(s.memo)+'</div>'
-   :(residents.length?'<div class="res">'+esc(residents.join('\n'))+'</div>':'');
+  // メモ優先＝メモを上に、住民名はその下に両方出す
+  const body=(s.memo?'<div class="memo'+(residents.length?' short':'')+'">'+esc(s.memo)+'</div>':'')
+   +(residents.length?'<div class="res">'+esc(residents.join('\n'))+'</div>':'');
   html+='<div class="tile" data-n="'+n+'"><div class="num">'+n+(s.name?' '+esc(s.name):'')+'</div>'
    +body+(raid?(raided?CHEST.replace('class="chest"','class="chest shift"'):CHEST):'')+(raided?SKULL:'')+(japanese?JAPAN:'')+'</div>';
  }
