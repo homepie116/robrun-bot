@@ -47,8 +47,61 @@ def save_data():
 DATA = load_data()
 
 
+def _new_decoder_record():
+    return {"members": {}, "board_message_id": None, "eviction_notified": False}
+
+
+def _migrate_decoder(g):
+    """旧・サーバー単位の記録を、既存の集計表チャンネルの記録へ移す。"""
+    changed = False
+    channels = g.setdefault("decoder_channels", {})
+    if not isinstance(channels, dict):
+        channels = g["decoder_channels"] = {}
+        changed = True
+    legacy_members = g.pop("members", None)
+    legacy_board = g.pop("board", None)
+    legacy_eviction = g.pop("eviction_notified", None)
+    if legacy_members is not None or legacy_board is not None or legacy_eviction is not None:
+        changed = True
+        board_channel = legacy_board.get("channel_id") if isinstance(legacy_board, dict) else None
+        # 集計表が無い旧記録は消さず、次に集計表を置いたチャットへ引き継ぐ。
+        key = str(board_channel) if board_channel else "_unassigned"
+        if legacy_members or legacy_board:
+            rec = channels.setdefault(key, _new_decoder_record())
+            if legacy_members and not rec.get("members"):
+                rec["members"] = legacy_members
+            if isinstance(legacy_board, dict) and not rec.get("board_message_id"):
+                rec["board_message_id"] = legacy_board.get("message_id")
+            if legacy_eviction is not None and not rec.get("eviction_notified"):
+                rec["eviction_notified"] = legacy_eviction
+    for rec in channels.values():
+        if isinstance(rec, dict):
+            for k, v in _new_decoder_record().items():
+                if k not in rec:
+                    rec[k] = v
+                    changed = True
+    return changed
+
+
 def guild_data(guild_id):
-    return DATA["guilds"].setdefault(str(guild_id), {"members": {}, "board": None})
+    g = DATA.setdefault("guilds", {}).setdefault(
+        str(guild_id), {"decoder_channels": {}})
+    _migrate_decoder(g)
+    return g
+
+
+def decoder_data(guild_id, channel_id):
+    """チャンネル／スレッドごとのデコーダー記録。"""
+    g = guild_data(guild_id)
+    return g["decoder_channels"].setdefault(str(channel_id), _new_decoder_record())
+
+
+_migrated = False
+for _g in list(DATA.get("guilds", {}).values()):
+    if isinstance(_g, dict):
+        _migrated = _migrate_decoder(_g) or _migrated
+if _migrated:
+    save_data()
 
 
 def points_of(m):
@@ -68,8 +121,8 @@ def bar(cur, goal, width=10):
     return "█" * filled + "░" * (width - filled)
 
 
-def build_embed(guild):
-    g = guild_data(guild.id)
+def build_embed(guild, channel_id):
+    g = decoder_data(guild.id, channel_id)
     t = totals(g)
     total_pts = sum(t[k] * POINTS[k] for k in POINTS)
     achieved = t["purple"] >= EVICTION["purple"] and t["gold"] >= EVICTION["gold"]
@@ -118,7 +171,7 @@ async def purge_before(channel, msg):
 
 
 async def maybe_notify_eviction(guild, channel):
-    g = guild_data(guild.id)
+    g = decoder_data(guild.id, channel.id)
     t = totals(g)
     achieved = t["purple"] >= EVICTION["purple"] and t["gold"] >= EVICTION["gold"]
     if achieved and not g.get("eviction_notified"):
@@ -139,16 +192,15 @@ async def maybe_notify_eviction(guild, channel):
 _board_lock = asyncio.Lock()
 
 
-async def update_board(guild):
-    """Repost the board at the bottom: send a fresh copy, delete the old one."""
+async def update_board(guild, channel_id):
+    """Repost that chat's board at the bottom: send a fresh copy, delete the old one."""
     async with _board_lock:
-        g = guild_data(guild.id)
-        board = g.get("board")
-        if not board:
+        g = decoder_data(guild.id, channel_id)
+        if not g.get("board_message_id"):
             return
-        channel = guild.get_channel_or_thread(board["channel_id"])
+        channel = guild.get_channel_or_thread(channel_id)
         if channel is None:
-            channel = bot.get_channel(board["channel_id"])
+            channel = bot.get_channel(channel_id)
         if channel is None:
             return
         # If the board is already the newest message, edit it in place so
@@ -157,20 +209,20 @@ async def update_board(guild):
             latest = [m async for m in channel.history(limit=1)]
         except discord.HTTPException:
             latest = []
-        if latest and latest[0].id == board["message_id"]:
+        if latest and latest[0].id == g["board_message_id"]:
             try:
-                await latest[0].edit(embed=build_embed(guild), view=DecoderBoardButtons())
+                await latest[0].edit(embed=build_embed(guild, channel_id), view=DecoderBoardButtons())
             except discord.HTTPException:
                 pass
             await purge_before(channel, latest[0])
             await maybe_notify_eviction(guild, channel)
             return
         try:
-            new_msg = await channel.send(embed=build_embed(guild), view=DecoderBoardButtons())
+            new_msg = await channel.send(embed=build_embed(guild, channel_id), view=DecoderBoardButtons())
         except discord.HTTPException:
             return
-        old_id = board["message_id"]
-        g["board"] = {"channel_id": board["channel_id"], "message_id": new_msg.id}
+        old_id = g["board_message_id"]
+        g["board_message_id"] = new_msg.id
         save_data()
         try:
             old_msg = await channel.fetch_message(old_id)
@@ -181,8 +233,8 @@ async def update_board(guild):
         await maybe_notify_eviction(guild, channel)
 
 
-def set_member(guild_id, user, green, purple, gold):
-    g = guild_data(guild_id)
+def set_member(guild_id, channel_id, user, green, purple, gold):
+    g = decoder_data(guild_id, channel_id)
     g["members"][str(user.id)] = {
         "name": user.display_name,
         "green": green,
@@ -197,13 +249,13 @@ def clamp(v):
     return max(0, min(MAX_COUNT, v))
 
 
-def adjust_member(guild_id, user, d_green, d_purple, d_gold):
-    cur = guild_data(guild_id)["members"].get(
+def adjust_member(guild_id, channel_id, user, d_green, d_purple, d_gold):
+    cur = decoder_data(guild_id, channel_id)["members"].get(
         str(user.id), {"green": 0, "purple": 0, "gold": 0})
     g = clamp(cur.get("green", 0) + d_green)
     p = clamp(cur.get("purple", 0) + d_purple)
     au = clamp(cur.get("gold", 0) + d_gold)
-    set_member(guild_id, user, g, p, au)
+    set_member(guild_id, channel_id, user, g, p, au)
     return g, p, au
 
 
@@ -214,10 +266,10 @@ class DecoderPanel(discord.ui.View):
         super().__init__(timeout=None)
 
     async def _adjust(self, interaction, dg, dp, da):
-        g, p, au = adjust_member(interaction.guild_id, interaction.user, dg, dp, da)
+        g, p, au = adjust_member(interaction.guild_id, interaction.channel_id, interaction.user, dg, dp, da)
         await interaction.response.send_message(
             f"🟢{g} 🟣{p} 🟡{au}（{g + p*3 + au*5}pt）", ephemeral=True)
-        await update_board(interaction.guild)
+        await update_board(interaction.guild, interaction.channel_id)
 
     @discord.ui.button(label="🟢 +1", style=discord.ButtonStyle.secondary,
                        custom_id="decoder:green_plus", row=0)
@@ -258,7 +310,7 @@ class DecoderPanel(discord.ui.View):
                        custom_id="decoder:list", row=2)
     async def list_btn(self, interaction, button):
         await interaction.response.send_message(
-            embed=build_embed(interaction.guild), ephemeral=True)
+            embed=build_embed(interaction.guild, interaction.channel_id), ephemeral=True)
 
 
 class DecoderBoardButtons(discord.ui.View):
@@ -276,7 +328,7 @@ class DecoderBoardButtons(discord.ui.View):
                        custom_id="decoder:list", row=0)
     async def list_btn(self, interaction, button):
         await interaction.response.send_message(
-            embed=build_embed(interaction.guild), ephemeral=True)
+            embed=build_embed(interaction.guild, interaction.channel_id), ephemeral=True)
 
 
 class RegisterModal(discord.ui.Modal, title="デコーダー所持数を登録"):
@@ -294,12 +346,12 @@ class RegisterModal(discord.ui.Modal, title="デコーダー所持数を登録")
                 "数字だけ入れてね（例：12）。", ephemeral=True
             )
             return
-        set_member(interaction.guild_id, interaction.user, g, p, au)
+        set_member(interaction.guild_id, interaction.channel_id, interaction.user, g, p, au)
         pts = g + p * 3 + au * 5
         await interaction.response.send_message(
             f"登録したよ：🟢{g} 🟣{p} 🟡{au}（{pts}pt）", ephemeral=True
         )
-        await update_board(interaction.guild)
+        await update_board(interaction.guild, interaction.channel_id)
 
 
 intents = discord.Intents.default()
@@ -319,26 +371,26 @@ async def cmd_register(interaction: discord.Interaction):
 @app_commands.guild_only()
 async def cmd_set(interaction: discord.Interaction, green: int, purple: int, gold: int):
     g, p, au = clamp(green), clamp(purple), clamp(gold)
-    set_member(interaction.guild_id, interaction.user, g, p, au)
+    set_member(interaction.guild_id, interaction.channel_id, interaction.user, g, p, au)
     await interaction.response.send_message(
         f"登録したよ：🟢{g} 🟣{p} 🟡{au}（{g + p*3 + au*5}pt）", ephemeral=True
     )
-    await update_board(interaction.guild)
+    await update_board(interaction.guild, interaction.channel_id)
 
 
 async def change(interaction, green, purple, gold, sign):
-    gdata = guild_data(interaction.guild_id)
+    gdata = decoder_data(interaction.guild_id, interaction.channel_id)
     cur = gdata["members"].get(str(interaction.user.id), {"green": 0, "purple": 0, "gold": 0})
     g = clamp(cur.get("green", 0) + sign * green)
     p = clamp(cur.get("purple", 0) + sign * purple)
     au = clamp(cur.get("gold", 0) + sign * gold)
-    set_member(interaction.guild_id, interaction.user, g, p, au)
+    set_member(interaction.guild_id, interaction.channel_id, interaction.user, g, p, au)
     word = "増やした" if sign > 0 else "減らした"
     await interaction.response.send_message(
         f"{word}よ。今の所持数：🟢{g} 🟣{p} 🟡{au}（{g + p*3 + au*5}pt）",
         ephemeral=True,
     )
-    await update_board(interaction.guild)
+    await update_board(interaction.guild, interaction.channel_id)
 
 
 @decoder.command(name="add", description="拾った分を足す")
@@ -358,13 +410,13 @@ async def cmd_use(interaction: discord.Interaction, green: int = 0, purple: int 
 @decoder.command(name="list", description="クラン全体の一覧と合計を見る")
 @app_commands.guild_only()
 async def cmd_list(interaction: discord.Interaction):
-    await interaction.response.send_message(embed=build_embed(interaction.guild))
+    await interaction.response.send_message(embed=build_embed(interaction.guild, interaction.channel_id))
 
 
 @decoder.command(name="me", description="自分の登録内容を見る")
 @app_commands.guild_only()
 async def cmd_me(interaction: discord.Interaction):
-    m = guild_data(interaction.guild_id)["members"].get(str(interaction.user.id))
+    m = decoder_data(interaction.guild_id, interaction.channel_id)["members"].get(str(interaction.user.id))
     if not m:
         await interaction.response.send_message(
             "まだ未登録。`/decoder register` で登録してね。", ephemeral=True
@@ -380,15 +432,22 @@ async def cmd_me(interaction: discord.Interaction):
 @decoder.command(name="board", description="このチャンネルに常時更新される集計表を置く")
 @app_commands.guild_only()
 async def cmd_board(interaction: discord.Interaction):
+    g = decoder_data(interaction.guild_id, interaction.channel_id)
+    channels = guild_data(interaction.guild_id)["decoder_channels"]
+    unassigned = channels.get("_unassigned")
+    if unassigned and not g.get("members"):
+        g["members"] = unassigned.get("members", {})
+        g["eviction_notified"] = unassigned.get("eviction_notified", False)
+        del channels["_unassigned"]
+        save_data()
     try:
-        msg = await interaction.channel.send(embed=build_embed(interaction.guild), view=DecoderBoardButtons())
+        msg = await interaction.channel.send(embed=build_embed(interaction.guild, interaction.channel_id), view=DecoderBoardButtons())
     except discord.Forbidden:
         await interaction.response.send_message(
             "このチャンネル／スレッドにBotが書き込めないよ。チャンネルの権限でDecoder-botに「チャンネルを見る」と「メッセージを送信」を許可してね。",
             ephemeral=True)
         return
-    g = guild_data(interaction.guild_id)
-    g["board"] = {"channel_id": interaction.channel_id, "message_id": msg.id}
+    g["board_message_id"] = msg.id
     save_data()
     await interaction.response.send_message(
         "集計表を置いたよ。登録が変わるたびに一番下へ出し直される。",
@@ -410,20 +469,21 @@ async def cmd_panel(interaction: discord.Interaction):
 @app_commands.guild_only()
 async def cmd_setuser(interaction: discord.Interaction, user: discord.Member,
                       green: int, purple: int, gold: int):
-    set_member(interaction.guild_id, user, clamp(green), clamp(purple), clamp(gold))
+    set_member(interaction.guild_id, interaction.channel_id, user, clamp(green), clamp(purple), clamp(gold))
     await interaction.response.send_message(f"{user.display_name} の登録を直したよ。", ephemeral=True)
-    await update_board(interaction.guild)
+    await update_board(interaction.guild, interaction.channel_id)
 
 
 @decoder.command(name="reset", description="【管理者】全員の登録を消す（ワイプ時）")
 @app_commands.default_permissions(manage_guild=True)
 @app_commands.guild_only()
 async def cmd_reset(interaction: discord.Interaction):
-    g = guild_data(interaction.guild_id)
+    g = decoder_data(interaction.guild_id, interaction.channel_id)
     g["members"] = {}
+    g["eviction_notified"] = False
     save_data()
     await interaction.response.send_message("全員の登録を消したよ。", ephemeral=True)
-    await update_board(interaction.guild)
+    await update_board(interaction.guild, interaction.channel_id)
 
 
 
@@ -804,12 +864,12 @@ async def cmd_highland_list(interaction: discord.Interaction):
 @decoder.command(name="debug", description="集計表の記録を確認する")
 @app_commands.guild_only()
 async def cmd_debug(interaction: discord.Interaction):
-    g = guild_data(interaction.guild_id)
-    board = g.get("board") or {}
+    channels = guild_data(interaction.guild_id)["decoder_channels"]
+    rec = channels.get(str(interaction.channel_id), {})
     await interaction.response.send_message(
-        f"記録されてる集計表の場所: {board.get('channel_id')}\n"
+        f"記録されてる集計表の場所: {', '.join(k for k, v in channels.items() if v.get('board_message_id')) or 'なし'}\n"
         f"今のチャンネル: {interaction.channel_id}\n"
-        f"登録メンバー数: {len(g.get('members', {}))}",
+        f"このチャットの登録メンバー数: {len(rec.get('members', {}))}",
         ephemeral=True)
 
 
@@ -934,15 +994,15 @@ async def on_message(message):
     if message.guild is None or message.author.bot:
         return
     g = guild_data(message.guild.id)
-    board = g.get("board")
+    board = g["decoder_channels"].get(str(message.channel.id))
     base_board = g.get("base_board")
-    in_decoder = board and board["channel_id"] == message.channel.id
+    in_decoder = bool(board and board.get("board_message_id"))
     in_base = base_board and base_board["channel_id"] == message.channel.id
     highland_board = g.get("highland_board")
     in_highland = highland_board and highland_board["channel_id"] == message.channel.id
     if not in_decoder and not in_base and not in_highland:
         return
-    if in_decoder and board["message_id"] == message.id:
+    if in_decoder and board["board_message_id"] == message.id:
         return
     if in_base and base_board["message_id"] == message.id:
         return
@@ -969,12 +1029,12 @@ async def on_message(message):
     nums = re.findall(r"\d+", message.content or "")
     if in_decoder and len(nums) == 3 and re.fullmatch(r"[\d\s,、]+", message.content.strip()):
         g, pu, au = (clamp(int(n)) for n in nums)
-        set_member(message.guild.id, message.author, g, pu, au)
+        set_member(message.guild.id, message.channel.id, message.author, g, pu, au)
         try:
             await message.add_reaction("✅")
         except discord.HTTPException:
             pass
-    gid = message.guild.id
+    gid = (message.guild.id, message.channel.id)
     old = _follow_tasks.get(gid)
     if old and not old.done():
         old.cancel()
@@ -985,7 +1045,7 @@ async def on_message(message):
         except asyncio.CancelledError:
             return
         if in_decoder:
-            await update_board(message.guild)
+            await update_board(message.guild, message.channel.id)
         if in_base:
             await update_base_board(message.guild)
         if in_highland:
@@ -1010,6 +1070,7 @@ MAP_ADDRESSES_PATH = os.path.join(BASE, "map_addresses.json")
 # 新しいものを先頭に追記する。履歴モーダルの「更新履歴」タブに表示される。
 # date は "YYYY-MM-DD HH:MM" 形式で時刻まで書くこと（今後の追記も同様）。
 CHANGELOG = [
+    {"date": "2026-12-27 04:42", "text": "デコーダー管理の記録をチャットごとに分けるように変更（既存の記録は今の集計表に引き継ぎ）"},
     {"date": "2026-12-27 00:42", "text": "土地一覧はメモを上・住民名を下に両方表示するように修正"},
     {"date": "2026-12-26 09:11", "text": "住所リストに手動登録したHighlandsの名前も土地一覧に表示されるように修正"},
     {"date": "2026-12-25 22:50", "text": "家に「日本人」チェック追加（日の丸マーク表示）"},
