@@ -486,16 +486,51 @@ async def cmd_setuser(interaction: discord.Interaction, user: discord.Member,
     await update_board(interaction.guild, interaction.channel_id)
 
 
-@decoder.command(name="reset", description="【管理者】全員の登録を消す（ワイプ時）")
-@app_commands.default_permissions(manage_guild=True)
+class ResetConfirmView(discord.ui.View):
+    """警告付きリセット確認。実行者本人だけ押せる。"""
+
+    def __init__(self, user_id):
+        super().__init__(timeout=60)
+        self.user_id = user_id
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message(
+                "この確認は実行した本人だけ押せるよ。", ephemeral=True)
+            return False
+        return True
+
+    def _disable_all(self):
+        for item in self.children:
+            item.disabled = True
+
+    @discord.ui.button(label="本当に消す", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction, button):
+        g = decoder_data(interaction.guild_id, interaction.channel_id)
+        g["members"] = {}
+        g["eviction_notified"] = False
+        save_data()
+        self._disable_all()
+        await interaction.response.edit_message(
+            content="全員の登録を消したよ。", view=self)
+        await update_board(interaction.guild, interaction.channel_id)
+
+    @discord.ui.button(label="やめる", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction, button):
+        self._disable_all()
+        await interaction.response.edit_message(
+            content="やめたよ。何も消してない。", view=self)
+
+
+@decoder.command(name="reset", description="全員の登録を消す（ワイプ時）")
 @app_commands.guild_only()
 async def cmd_reset(interaction: discord.Interaction):
     g = decoder_data(interaction.guild_id, interaction.channel_id)
-    g["members"] = {}
-    g["eviction_notified"] = False
-    save_data()
-    await interaction.response.send_message("全員の登録を消したよ。", ephemeral=True)
-    await update_board(interaction.guild, interaction.channel_id)
+    count = len(g.get("members", {}))
+    await interaction.response.send_message(
+        f"⚠️ このチャットのデコーダー記録（{count}人分）を全部消すよ。"
+        "元に戻せないけど、本当にいい？",
+        view=ResetConfirmView(interaction.user.id), ephemeral=True)
 
 
 
@@ -1907,6 +1942,7 @@ MAP_ADDRESSES_PATH = os.path.join(BASE, "map_addresses.json")
 # 新しいものを先頭に追記する。履歴モーダルの「更新履歴」タブに表示される。
 # date は "YYYY-MM-DD HH:MM" 形式で時刻まで書くこと（今後の追記も同様）。
 CHANGELOG = [
+    {"date": "2026-12-28 06:20", "text": "/decoder reset は管理者じゃなくても実行可能に（警告＋確認ボタン付き）"},
     {"date": "2026-12-28 05:36", "text": "集計表更新時に消すのは数字の入力文だけに変更（通常の会話は残る）"},
     {"date": "2026-12-27 19:15", "text": "クラン戦スクショの読み取り準備が容量不足で失敗する問題を修正（掃除してから軽量構成で入れる）"},
     {"date": "2026-12-27 18:43", "text": "クラン戦スクショを受け取ったら👀リアクションを付け、処理状態を確認できるように追加"},
