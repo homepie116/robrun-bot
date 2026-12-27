@@ -877,11 +877,54 @@ async def cmd_debug(interaction: discord.Interaction):
 # Discordにクラン戦画面（CONFLICTS/CLAIMS）のスクショが貼られたらOCRで読み取り、
 # 戦闘ごとに1件ずつ参加表明ボタン付きEmbedを投稿する。普通の画像には反応しない。
 # OCR（rapidocr-onnxruntime/Pillow）は遅延import。未導入でもBot全体は落ちない。
+# 起動時pip installが走らない環境（User Uploaded Files ON等）でも使えるよう、
+# 未導入なら画像が来た時にBot自身がpip installしてからOCRを続行する。
 import io as _io
 import threading as _threading
 
 _ocr_engine = None
 _ocr_lock = _threading.Lock()
+_ocr_install_lock = _threading.Lock()
+_ocr_install_async_lock = asyncio.Lock()
+
+
+def _ocr_libs_available():
+    try:
+        import importlib.util
+        return (importlib.util.find_spec("PIL") is not None
+                and importlib.util.find_spec("rapidocr_onnxruntime") is not None)
+    except Exception:
+        return False
+
+
+def _ensure_ocr_libs_sync():
+    """OCRライブラリが無ければpip installする。(成功, エラー概要) を返す。
+    同時実行はロックで1回だけにし、待った側は導入済みか再確認してから戻る。"""
+    if _ocr_libs_available():
+        return True, ""
+    with _ocr_install_lock:
+        if _ocr_libs_available():
+            return True, ""
+        import subprocess
+        print("クラン戦OCR: ライブラリ未導入のため pip install を実行するよ")
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "--no-cache-dir",
+                 "--disable-pip-version-check",
+                 "rapidocr-onnxruntime", "Pillow"],
+                capture_output=True, text=True, timeout=900)
+        except Exception as e:
+            print(f"クラン戦OCR: pip install 実行に失敗（{e}）")
+            return False, str(e)[:200]
+        import importlib
+        importlib.invalidate_caches()
+        if proc.returncode == 0 and _ocr_libs_available():
+            print("クラン戦OCR: pip install 完了")
+            return True, ""
+        tail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        reason = tail[-1][:200] if tail else f"終了コード {proc.returncode}"
+        print(f"クラン戦OCR: pip install 失敗（{reason}）")
+        return False, reason
 
 
 def _normalize_ocr_items(raw):
@@ -1316,8 +1359,7 @@ class ClanBattleView(discord.ui.View):
 
 async def handle_clan_battle_screenshot(message):
     """画像添付をOCRし、クラン戦画面なら戦闘ごとにEmbedを投稿する。"""
-    battles_store = clan_battles_data(message.guild.id)
-    index = 0
+    image_atts = []
     for att in message.attachments[:4]:
         content_type = att.content_type or ""
         filename = (att.filename or "").lower()
@@ -1326,6 +1368,36 @@ async def handle_clan_battle_screenshot(message):
             continue
         if att.size and att.size > 20 * 1024 * 1024:
             continue
+        image_atts.append(att)
+    if not image_atts:
+        return
+    if not _ocr_libs_available():
+        # 未導入ならBot自身でpip installしてから続行する（同時実行は1回だけ）
+        async with _ocr_install_async_lock:
+            if not _ocr_libs_available():
+                notice = None
+                try:
+                    notice = await message.channel.send(
+                        "読み取りの準備中…少し待ってね（初回だけ数分かかるかも）")
+                except discord.HTTPException:
+                    pass
+                ok, reason = await asyncio.to_thread(_ensure_ocr_libs_sync)
+                if not ok:
+                    try:
+                        await message.channel.send(
+                            f"読み取りの準備に失敗しちゃった（{reason}）。"
+                            "もう一度スクショを貼ってみて")
+                    except discord.HTTPException:
+                        pass
+                    return
+                if notice is not None:
+                    try:
+                        await notice.delete()
+                    except discord.HTTPException:
+                        pass
+    battles_store = clan_battles_data(message.guild.id)
+    index = 0
+    for att in image_atts:
         try:
             image_bytes = await att.read()
         except discord.HTTPException:
@@ -1556,6 +1628,7 @@ MAP_ADDRESSES_PATH = os.path.join(BASE, "map_addresses.json")
 # 新しいものを先頭に追記する。履歴モーダルの「更新履歴」タブに表示される。
 # date は "YYYY-MM-DD HH:MM" 形式で時刻まで書くこと（今後の追記も同様）。
 CHANGELOG = [
+    {"date": "2026-12-27 18:40", "text": "クラン戦スクショの読み取り部品が無い時はBotが自動で用意してから読み取るように修正"},
     {"date": "2026-12-27 18:35", "text": "クラン戦スクショを貼ると自動でリスト化して参加表明できるように追加"},
     {"date": "2026-12-27 04:42", "text": "デコーダー管理の記録をチャットごとに分けるように変更（既存の記録は今の集計表に引き継ぎ）"},
     {"date": "2026-12-27 00:42", "text": "土地一覧はメモを上・住民名を下に両方表示するように修正"},
