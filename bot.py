@@ -161,11 +161,23 @@ def build_embed(guild, channel_id):
     return embed
 
 
+def is_decoder_number_message(message):
+    """デコーダーの数字入力文（「緑 紫 金」形式、例: 3 6 8）かどうか。"""
+    content = (getattr(message, "content", "") or "").strip()
+    return (len(re.findall(r"\d+", content)) == 3
+            and re.fullmatch(r"[\d\s,、]+", content) is not None)
+
+
 async def purge_before(channel, msg):
-    """Delete older messages in the board channel/thread (pinned kept)."""
+    """集計表より前の数字入力文だけを消す（通常の会話・ピン留めは残す）。
+
+    デコーダー・拠点住所・Highlandsの各ボード更新から共通で呼ばれる。
+    古い集計表メッセージ自体の削除は各更新処理側で別途行う。
+    """
     try:
-        await channel.purge(limit=50, before=msg,
-                            check=lambda m: not m.pinned)
+        await channel.purge(
+            limit=50, before=msg,
+            check=lambda m: not m.pinned and is_decoder_number_message(m))
     except (discord.HTTPException, AttributeError):
         pass
 
@@ -1895,6 +1907,7 @@ MAP_ADDRESSES_PATH = os.path.join(BASE, "map_addresses.json")
 # 新しいものを先頭に追記する。履歴モーダルの「更新履歴」タブに表示される。
 # date は "YYYY-MM-DD HH:MM" 形式で時刻まで書くこと（今後の追記も同様）。
 CHANGELOG = [
+    {"date": "2026-12-28 05:36", "text": "集計表更新時に消すのは数字の入力文だけに変更（通常の会話は残る）"},
     {"date": "2026-12-27 19:15", "text": "クラン戦スクショの読み取り準備が容量不足で失敗する問題を修正（掃除してから軽量構成で入れる）"},
     {"date": "2026-12-27 18:43", "text": "クラン戦スクショを受け取ったら👀リアクションを付け、処理状態を確認できるように追加"},
     {"date": "2026-12-27 18:40", "text": "クラン戦スクショの読み取り部品が無い時はBotが自動で用意してから読み取るように修正"},
