@@ -879,7 +879,11 @@ async def cmd_debug(interaction: discord.Interaction):
 # OCR（rapidocr-onnxruntime/Pillow）は遅延import。未導入でもBot全体は落ちない。
 # 起動時pip installが走らない環境（User Uploaded Files ON等）でも使えるよう、
 # 未導入なら画像が来た時にBot自身がpip installしてからOCRを続行する。
+# Wispbyte無料枠はディスク1GBしかないため、インストール前にpipキャッシュと
+# 途中失敗したOCR関連パッケージを掃除し、opencv-python（GUI付き・重い）の
+# 代わりに opencv-python-headless を使う軽量構成で入れる。
 import io as _io
+import shutil as _shutil
 import threading as _threading
 
 _ocr_engine = None
@@ -904,6 +908,13 @@ _ocr_status = {
     "battles_found": 0,         # 読み取れた件数
     "posted": 0,                # 投稿できた件数
     "libs_available": False,    # OCRライブラリ有無（取得時に再判定）
+    "disk_free_bytes": None,    # 空き容量（取得時に再判定）
+    "disk_free_mb": None,
+    "disk_total_bytes": None,
+    "disk_used_bytes": None,
+    "cleanup_freed_bytes": 0,   # 直近の掃除で空けた容量
+    "cleanup_freed_mb": 0,
+    "cleanup_deleted": [],      # 直近の掃除で消したもの（名前のみ）
 }
 
 
@@ -917,16 +928,170 @@ def _get_ocr_status():
     with _ocr_status_lock:
         status = dict(_ocr_status)
     status["libs_available"] = _ocr_libs_available()
+    try:
+        usage = _shutil.disk_usage(BASE)
+        status["disk_free_bytes"] = usage.free
+        status["disk_free_mb"] = round(usage.free / 1024 / 1024, 1)
+        status["disk_total_bytes"] = usage.total
+        status["disk_used_bytes"] = usage.used
+    except Exception:
+        pass
     return status
 
 
 def _ocr_libs_available():
+    # 一部だけ入った途中失敗状態を「導入済み」と誤判定しないよう全部見る
     try:
         import importlib.util
-        return (importlib.util.find_spec("PIL") is not None
-                and importlib.util.find_spec("rapidocr_onnxruntime") is not None)
+        return all(importlib.util.find_spec(name) is not None
+                   for name in ("PIL", "rapidocr_onnxruntime", "cv2",
+                                "onnxruntime", "numpy"))
     except Exception:
         return False
+
+
+# 掃除対象: OCR専用でBot本体（discord.py/aiohttp等）が使わないものだけ。
+# 名前が完全一致、または「名前-」「名前_」「名前.」で始まるものを対象にする
+# （例: cv2, opencv_python_headless-*.dist-info, numpy.libs, PIL, six.py）。
+_OCR_PACKAGE_NAMES = (
+    "cv2", "opencv", "onnxruntime", "rapidocr", "shapely", "numpy",
+    "pil", "pillow", "pyclipper", "yaml", "_yaml", "pyyaml", "six",
+    "tqdm", "coloredlogs", "flatbuffers", "protobuf", "sympy", "mpmath",
+)
+# 絶対に消さないもの（Bot本体とその依存）。掃除対象と重なってもこちらが優先。
+_PROTECTED_PACKAGE_NAMES = (
+    "discord", "aiohttp", "aiosignal", "async_timeout", "attr", "attrs",
+    "certifi", "charset_normalizer", "frozenlist", "idna", "multidict",
+    "propcache", "typing_extensions", "yarl", "pip", "setuptools",
+    "wheel", "pkg_resources", "_distutils_hack", "distutils-precedence",
+)
+
+
+def _is_ocr_package_name(name):
+    low = name.lower()
+    for protected in _PROTECTED_PACKAGE_NAMES:
+        if low == protected or low.startswith(
+                (protected + "-", protected + "_", protected + ".")):
+            return False
+    return any(low == pat or low.startswith((pat + "-", pat + "_", pat + "."))
+               for pat in _OCR_PACKAGE_NAMES)
+
+
+def _site_packages_dirs():
+    dirs = []
+    try:
+        import site
+        candidates = list(site.getsitepackages())
+        try:
+            candidates.append(site.getusersitepackages())
+        except Exception:
+            pass
+    except Exception:
+        candidates = []
+    candidates += [p for p in sys.path
+                   if p and os.path.basename(p.rstrip("/\\")) in
+                   ("site-packages", "dist-packages")]
+    for path in candidates:
+        try:
+            real = os.path.realpath(path)
+        except Exception:
+            continue
+        if real not in dirs and os.path.isdir(real):
+            dirs.append(real)
+    return dirs
+
+
+def _path_size(path):
+    total = 0
+    try:
+        if os.path.islink(path) or os.path.isfile(path):
+            return os.path.getsize(path)
+        for root, _dirs, files in os.walk(path):
+            for fname in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, fname))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
+def _remove_path(path):
+    """pathを削除して空いたバイト数を返す。失敗しても例外は出さない。"""
+    size = _path_size(path)
+    try:
+        if os.path.islink(path) or os.path.isfile(path):
+            os.remove(path)
+        elif os.path.isdir(path):
+            _shutil.rmtree(path, ignore_errors=True)
+        else:
+            return 0
+    except OSError:
+        return 0
+    return 0 if os.path.exists(path) else size
+
+
+def _cleanup_before_ocr_install():
+    """pipキャッシュと途中失敗したOCR関連パッケージを消して空きを作る。
+    (空けたバイト数, 消した名前リスト) を返す。Bot本体のパッケージは消さない。"""
+    freed = 0
+    deleted = []
+
+    # pipキャッシュ（~/.cache/pip、環境変数指定があればそちらも）
+    cache_candidates = []
+    for env_name in ("PIP_CACHE_DIR", "XDG_CACHE_HOME"):
+        value = os.environ.get(env_name)
+        if value:
+            cache_candidates.append(
+                value if env_name == "PIP_CACHE_DIR"
+                else os.path.join(value, "pip"))
+    cache_candidates.append(os.path.join(os.path.expanduser("~"),
+                                         ".cache", "pip"))
+    # pipが途中で死んだ時の作業フォルダ残骸
+    try:
+        import tempfile
+        tmp_dir = tempfile.gettempdir()
+        cache_candidates += [os.path.join(tmp_dir, name)
+                             for name in os.listdir(tmp_dir)
+                             if name.startswith("pip-")]
+    except Exception:
+        pass
+    seen = set()
+    for path in cache_candidates:
+        real = os.path.realpath(path)
+        if real in seen or not os.path.exists(real):
+            continue
+        seen.add(real)
+        got = _remove_path(real)
+        if got:
+            freed += got
+            deleted.append(os.path.basename(real) + "（pipキャッシュ）")
+
+    # site-packages内のOCR関連パッケージ（途中失敗の残骸含む）
+    for sp_dir in _site_packages_dirs():
+        try:
+            names = os.listdir(sp_dir)
+        except OSError:
+            continue
+        for name in names:
+            if not _is_ocr_package_name(name):
+                continue
+            path = os.path.join(sp_dir, name)
+            # site-packages直下以外は触らない（念のための安全確認）
+            if os.path.dirname(os.path.realpath(path)) != sp_dir:
+                continue
+            got = _remove_path(path)
+            if got:
+                freed += got
+                deleted.append(name)
+
+    print(f"クラン戦OCR: 掃除で {freed / 1024 / 1024:.1f}MB 空けたよ"
+          f"（{len(deleted)}件）")
+    _set_ocr_status(cleanup_freed_bytes=freed,
+                    cleanup_freed_mb=round(freed / 1024 / 1024, 1),
+                    cleanup_deleted=deleted[:50])
+    return freed, deleted
 
 
 def _ensure_ocr_libs_sync():
@@ -938,23 +1103,41 @@ def _ensure_ocr_libs_sync():
         if _ocr_libs_available():
             return True, ""
         import subprocess
-        print("クラン戦OCR: ライブラリ未導入のため pip install を実行するよ")
+        # 容量不足対策: 先にpipキャッシュと途中失敗パッケージを掃除する
         try:
-            proc = subprocess.run(
-                [sys.executable, "-m", "pip", "install", "--no-cache-dir",
-                 "--disable-pip-version-check",
-                 "rapidocr-onnxruntime", "Pillow"],
-                capture_output=True, text=True, timeout=900)
+            _cleanup_before_ocr_install()
         except Exception as e:
-            print(f"クラン戦OCR: pip install 実行に失敗（{e}）")
-            return False, str(e)[:200]
+            print(f"クラン戦OCR: 掃除に失敗（{e}）そのまま続行するよ")
+        print("クラン戦OCR: ライブラリ未導入のため pip install を実行するよ")
+        # 軽量構成: rapidocr本体は --no-deps で入れ（重いopencv-pythonを
+        # 引っ張らせない）、依存は必要最小限を手動で入れる。
+        # opencvはGUI無しの opencv-python-headless を使う。
+        pip_base = [sys.executable, "-m", "pip", "install",
+                    "--no-cache-dir", "--disable-pip-version-check"]
+        commands = [
+            pip_base + ["--no-deps", "rapidocr-onnxruntime"],
+            pip_base + ["onnxruntime", "numpy<3", "Pillow", "pyclipper",
+                        "Shapely", "PyYAML", "six", "tqdm",
+                        "opencv-python-headless"],
+        ]
+        proc = None
+        for cmd in commands:
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True,
+                                      timeout=900)
+            except Exception as e:
+                print(f"クラン戦OCR: pip install 実行に失敗（{e}）")
+                return False, str(e)[:200]
+            if proc.returncode != 0:
+                break
         import importlib
         importlib.invalidate_caches()
-        if proc.returncode == 0 and _ocr_libs_available():
+        if proc is not None and proc.returncode == 0 and _ocr_libs_available():
             print("クラン戦OCR: pip install 完了")
             return True, ""
-        tail = (proc.stderr or proc.stdout or "").strip().splitlines()
-        reason = tail[-1][:200] if tail else f"終了コード {proc.returncode}"
+        tail = ((proc.stderr or proc.stdout or "").strip().splitlines()
+                if proc is not None else [])
+        reason = tail[-1][:200] if tail else "終了コード不明"
         print(f"クラン戦OCR: pip install 失敗（{reason}）")
         return False, reason
 
@@ -1712,6 +1895,7 @@ MAP_ADDRESSES_PATH = os.path.join(BASE, "map_addresses.json")
 # 新しいものを先頭に追記する。履歴モーダルの「更新履歴」タブに表示される。
 # date は "YYYY-MM-DD HH:MM" 形式で時刻まで書くこと（今後の追記も同様）。
 CHANGELOG = [
+    {"date": "2026-12-27 19:15", "text": "クラン戦スクショの読み取り準備が容量不足で失敗する問題を修正（掃除してから軽量構成で入れる）"},
     {"date": "2026-12-27 18:43", "text": "クラン戦スクショを受け取ったら👀リアクションを付け、処理状態を確認できるように追加"},
     {"date": "2026-12-27 18:40", "text": "クラン戦スクショの読み取り部品が無い時はBotが自動で用意してから読み取るように修正"},
     {"date": "2026-12-27 18:35", "text": "クラン戦スクショを貼ると自動でリスト化して参加表明できるように追加"},
