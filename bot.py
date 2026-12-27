@@ -1651,36 +1651,17 @@ async def handle_clan_battle_screenshot(message):
                         reaction_error=f"{type(e).__name__}: {e}"[:300])
     try:
         if not _ocr_libs_available():
-            _set_ocr_status(stage="準備中",
-                            detail="OCRライブラリ未導入のため準備する")
-            # 未導入ならBot自身でpip installしてから続行する（同時実行は1回だけ）
-            async with _ocr_install_async_lock:
-                if not _ocr_libs_available():
-                    notice = None
-                    try:
-                        notice = await message.channel.send(
-                            "読み取りの準備中…少し待ってね（初回だけ数分かかるかも）")
-                    except Exception as e:
-                        _set_ocr_status(
-                            detail=f"準備中メッセージの投稿に失敗（権限不足かも）: {e}"[:300])
-                    _set_ocr_status(stage="インストール中")
-                    ok, reason = await asyncio.to_thread(_ensure_ocr_libs_sync)
-                    if not ok:
-                        _set_ocr_status(stage="失敗",
-                                        error=f"インストール失敗: {reason}"[:300])
-                        try:
-                            await message.channel.send(
-                                f"読み取りの準備に失敗しちゃった（{reason}）。"
-                                "もう一度スクショを貼ってみて")
-                        except Exception as e:
-                            _set_ocr_status(
-                                detail=f"失敗メッセージの投稿にも失敗: {e}"[:300])
-                        return
-                    if notice is not None:
-                        try:
-                            await notice.delete()
-                        except discord.HTTPException:
-                            pass
+            # 自動インストールはしない（CPU/容量でBot・マップを巻き込むため）。
+            # ライブラリが入っている環境でのみOCRする。
+            _set_ocr_status(stage="失敗",
+                            detail="OCRライブラリ未導入（自動インストール停止中）")
+            try:
+                await message.channel.send(
+                    "スクショの読み取りは今止まってるよ（部品が入ってないため）")
+            except Exception as e:
+                _set_ocr_status(
+                    detail=f"未導入メッセージの投稿にも失敗: {e}"[:300])
+            return
         battles_store = clan_battles_data(message.guild.id)
         index = 0
         found = 0
@@ -1942,6 +1923,7 @@ MAP_ADDRESSES_PATH = os.path.join(BASE, "map_addresses.json")
 # 新しいものを先頭に追記する。履歴モーダルの「更新履歴」タブに表示される。
 # date は "YYYY-MM-DD HH:MM" 形式で時刻まで書くこと（今後の追記も同様）。
 CHANGELOG = [
+    {"date": "2026-12-28 06:21", "text": "クラン戦スクショ読み取り部品の自動インストールを停止（Bot・マップ安定のため）"},
     {"date": "2026-12-28 06:20", "text": "/decoder reset は管理者じゃなくても実行可能に（警告＋確認ボタン付き）"},
     {"date": "2026-12-28 05:36", "text": "集計表更新時に消すのは数字の入力文だけに変更（通常の会話は残る）"},
     {"date": "2026-12-27 19:15", "text": "クラン戦スクショの読み取り準備が容量不足で失敗する問題を修正（掃除してから軽量構成で入れる）"},
