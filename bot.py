@@ -873,6 +873,487 @@ async def cmd_debug(interaction: discord.Interaction):
         ephemeral=True)
 
 
+# ---------- クラン戦スクショ自動リスト化 ----------
+# Discordにクラン戦画面（CONFLICTS/CLAIMS）のスクショが貼られたらOCRで読み取り、
+# 戦闘ごとに1件ずつ参加表明ボタン付きEmbedを投稿する。普通の画像には反応しない。
+# OCR（rapidocr-onnxruntime/Pillow）は遅延import。未導入でもBot全体は落ちない。
+import io as _io
+import threading as _threading
+
+_ocr_engine = None
+_ocr_lock = _threading.Lock()
+
+
+def _normalize_ocr_items(raw):
+    """OCR結果を (x, y, テキスト) のリストにそろえる。
+    rapidocr形式 ([[x,y],...], text, score) と単体テスト用 (x, y, text) の両対応。"""
+    items = []
+    for entry in raw or []:
+        try:
+            if (len(entry) >= 2 and isinstance(entry[0], (list, tuple))
+                    and entry[0] and isinstance(entry[0][0], (list, tuple))):
+                box, text = entry[0], entry[1]
+                x = min(float(p[0]) for p in box)
+                y = min(float(p[1]) for p in box)
+            elif len(entry) >= 3:
+                x, y, text = float(entry[0]), float(entry[1]), entry[2]
+            else:
+                continue
+        except Exception:
+            continue
+        text = str(text).strip()
+        if text:
+            items.append((x, y, text))
+    return items
+
+
+def _battle_side_by_color(image, ax, ay, scale):
+    """カード左端の縦線の色で攻撃/防衛を判定する（青=防衛、赤=攻撃）。
+    縦線が色付きでなければNone（呼び出し側で文言からフォールバック）。"""
+    if image is None:
+        return None
+    try:
+        w, h = image.size
+        x0 = max(0, int(ax - 42 * scale))
+        x1 = min(w - 1, int(ax - 4 * scale))
+        y0 = max(0, int(ay - 135 * scale))
+        y1 = min(h - 1, int(ay + 55 * scale))
+        if x1 <= x0 or y1 <= y0:
+            return None
+        px = image.load()
+        max_blue = max_red = 0
+        for x in range(x0, x1 + 1):
+            blue = red = 0
+            for y in range(y0, y1 + 1):
+                r, g, b = px[x, y][:3]
+                if b > 90 and b > r + 40 and b > g + 12:
+                    blue += 1
+                elif r > 90 and r > g + 35 and r > b + 35:
+                    red += 1
+            max_blue = max(max_blue, blue)
+            max_red = max(max_red, red)
+        threshold = max(12, (y1 - y0) * 0.25)
+        if max_blue >= threshold and max_blue > max_red * 1.5:
+            return "防衛"
+        if max_red >= threshold and max_red > max_blue * 1.5:
+            return "攻撃"
+    except Exception:
+        pass
+    return None
+
+
+def _clean_opponent(text):
+    text = re.sub(r"\]\s*", "] ", (text or "").strip())
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text or text.lower() in ("none", "-", "—"):
+        return "なし"
+    return text
+
+
+def parse_clan_battles(raw_ocr, image=None, image_size=None):
+    """OCR結果からクラン戦カードを読み取る。クラン戦画面でなければ空リスト。"""
+    items = _normalize_ocr_items(raw_ocr)
+    if not items:
+        return []
+    size = image_size or (image.size if image is not None else None)
+    scale = (size[0] / 1920.0) if size else 1.0
+    scale = max(0.35, min(2.0, scale))
+
+    def near(ax, ay, dx0, dx1, dy0, dy1):
+        return [(x, y, t) for x, y, t in items
+                if ax + dx0 * scale <= x <= ax + dx1 * scale
+                and ay + dy0 * scale <= y <= ay + dy1 * scale]
+
+    # 人数（12v12等）が各カードのアンカーになる
+    anchors = []
+    for x, y, t in items:
+        m = re.search(r"(\d{1,2})\s*v(?:s)?\s*(\d{1,2})", t, re.I)
+        if m and 1 <= int(m.group(1)) <= 50 and 1 <= int(m.group(2)) <= 50:
+            anchors.append((x, y, int(m.group(1)), int(m.group(2))))
+    if not anchors:
+        return []
+    # クラン戦画面らしい文言が無ければ普通の画像として無視する
+    joined = " ".join(t.lower() for _, _, t in items)
+    if not any(k in joined for k in ("protection against", "controlled by",
+                                      "battle starts", "conflicts", "claims")):
+        return []
+
+    battles = []
+    for ax, ay, cap, enemy_cap in anchors:
+        # 日時（カード右上）
+        time_text = date_text = ""
+        best = None
+        for x, y, t in near(ax, ay, 250, 650, -150, -55):
+            m = re.search(r"\b([01]?\d|2[0-3])[:：]([0-5]\d)\b", t)
+            if m:
+                dist = abs(y - (ay - 118 * scale))
+                if best is None or dist < best[0]:
+                    best = (dist, f"{int(m.group(1)):02d}:{m.group(2)}")
+        if best:
+            time_text = best[1]
+        best = None
+        for x, y, t in near(ax, ay, 250, 650, -150, -55):
+            m = re.search(r"\b(\d{1,2})[./](\d{1,2})[./](\d{2,4})\b", t)
+            if m:
+                year = int(m.group(3))
+                if year < 100:
+                    year += 2000
+                dist = abs(y - (ay - 96 * scale))
+                if best is None or dist < best[0]:
+                    best = (dist, f"{year}/{int(m.group(2)):02d}/{int(m.group(1)):02d}")
+        if best:
+            date_text = best[1]
+        datetime_text = " ".join(p for p in (date_text, time_text) if p) or "不明"
+
+        # 場所（人数アイコンの少し上、カテゴリ行の下）
+        place = ""
+        best = None
+        for x, y, t in near(ax, ay, -30, 320, -130, -55):
+            low = t.lower()
+            if ("|" in t or "business" in low or low.strip() == "district"
+                    or "protection" in low or "controlled" in low
+                    or "battle" in low or "conflicts" in low or "claims" in low
+                    or re.fullmatch(r"[\d:./\s]+", t) or len(t) < 2):
+                continue
+            dist = abs(y - (ay - 92 * scale))
+            if t.upper() == t:
+                dist -= 5 * scale
+            if best is None or dist < best[0]:
+                best = (dist, t.strip(" ・|"))
+        if best:
+            place = best[1]
+
+        # 相手クラン（人数の右横）
+        opponent = ""
+        best = None
+        for x, y, t in near(ax, ay, 35, 420, -28, 28):
+            low = t.lower()
+            if ("protection" in low or "controlled" in low or "battle" in low
+                    or re.fullmatch(r"[\d:./\s]+", t)):
+                continue
+            dist = abs(y - (ay - 7 * scale)) + max(0, x - ax - 90 * scale) * 0.1
+            if best is None or dist < best[0]:
+                best = (dist, t)
+        if best:
+            opponent = _clean_opponent(best[1])
+        else:
+            opponent = "不明"
+
+        # 攻撃/防衛：カード左端の縦線の色（青=防衛、赤=攻撃）が優先。
+        # 色が取れない時は Protection against=防衛、それ以外=攻撃。
+        side = _battle_side_by_color(image, ax, ay, scale)
+        if side is None:
+            labels = " ".join(t.lower() for _, _, t in near(ax, ay, -30, 420, -80, 10))
+            side = "防衛" if "protection against" in labels else "攻撃"
+
+        if not place and opponent == "不明" and datetime_text == "不明":
+            continue
+        battles.append({
+            "_x": ax, "_y": ay,
+            "datetime": datetime_text,
+            "place": place or "不明",
+            "side": side,
+            "size": f"{cap}v{enemy_cap}",
+            "capacity": cap,
+            "opponent": opponent,
+            "participants": [],
+        })
+
+    # 左の列から順に、上から下へ（CONFLICTS列→CLAIMS列の順になる）
+    battles.sort(key=lambda b: (int(b["_x"] / (320 * scale)), b["_y"]))
+    seen = set()
+    result = []
+    for b in battles:
+        key = (b["datetime"], b["place"], b["side"], b["size"], b["opponent"])
+        if key in seen:
+            continue
+        seen.add(key)
+        del b["_x"], b["_y"]
+        result.append(b)
+    return result
+
+
+def _ocr_clan_battles_sync(image_bytes):
+    """OCRを実行してクラン戦リストを返す。失敗したら空リスト（Botは落とさない）。"""
+    global _ocr_engine
+    try:
+        from PIL import Image
+        from rapidocr_onnxruntime import RapidOCR
+    except Exception as e:
+        print(f"クラン戦OCR: ライブラリが未導入のためスキップ（{e}）")
+        return []
+    with _ocr_lock:  # エンジンを使い回し、同時実行でメモリを圧迫しない
+        try:
+            if _ocr_engine is None:
+                try:
+                    _ocr_engine = RapidOCR(intra_op_num_threads=2,
+                                           inter_op_num_threads=1)
+                except TypeError:
+                    _ocr_engine = RapidOCR()
+            img = Image.open(_io.BytesIO(image_bytes)).convert("RGB")
+            if img.width > 1920:
+                img = img.resize((1920, int(img.height * 1920 / img.width)),
+                                 Image.LANCZOS)
+            elif img.width < 900:
+                img = img.resize((1350, int(img.height * 1350 / img.width)),
+                                 Image.LANCZOS)
+            buf = _io.BytesIO()
+            # JPEG再圧縮だと青い相手クラン名が潰れて読み落とすためPNGで渡す
+            img.save(buf, format="PNG")
+            result, _elapse = _ocr_engine(buf.getvalue())
+            return parse_clan_battles(result, image=img)
+        except Exception:
+            traceback.print_exc()
+            return []
+
+
+def clan_battles_data(guild_id):
+    return guild_data(guild_id).setdefault("clan_battles", {})
+
+
+def _find_clan_battle(guild_id, battle_id):
+    if guild_id is None:
+        return None
+    battle = clan_battles_data(guild_id).get(str(battle_id))
+    return battle if isinstance(battle, dict) else None
+
+
+def build_clan_battle_embed(battle):
+    side = battle.get("side", "攻撃")
+    capacity = int(battle.get("capacity") or 0)
+    participants = battle.get("participants") or []
+    full = capacity > 0 and len(participants) >= capacity
+    embed = discord.Embed(
+        title=f"{'🛡️' if side == '防衛' else '⚔️'} {side} {battle.get('place', '不明')}",
+        color=0x2E9BFF if side == "防衛" else 0xE23B3B,
+    )
+    embed.add_field(name="日時", value=battle.get("datetime") or "不明", inline=True)
+    embed.add_field(name="場所", value=battle.get("place") or "不明", inline=True)
+    embed.add_field(name="攻撃/防衛", value=side, inline=True)
+    embed.add_field(name="人数", value=battle.get("size") or "不明", inline=True)
+    embed.add_field(name="相手クラン", value=battle.get("opponent") or "不明", inline=True)
+    count_text = f"{len(participants)}/{capacity}" if capacity else str(len(participants))
+    if full:
+        count_text += "（満員・以降は補欠）"
+    embed.add_field(name="参加人数", value=count_text, inline=True)
+    regular = participants[:capacity] if capacity else participants
+    reserve = participants[capacity:] if capacity else []
+    if regular:
+        lines = [f"{i}. <@{p.get('id')}>" for i, p in enumerate(regular, 1)]
+        embed.add_field(name="参加者", value="\n".join(lines)[:1024], inline=False)
+    else:
+        embed.add_field(name="参加者", value="まだいないよ。「参加する」ボタンで表明してね",
+                        inline=False)
+    if reserve:
+        lines = [f"{i}. <@{p.get('id')}>" for i, p in enumerate(reserve, 1)]
+        embed.add_field(name="補欠", value="\n".join(lines)[:1024], inline=False)
+    embed.set_footer(text="スクショから自動作成。読み間違いは「修正」ボタンから直せるよ")
+    return embed
+
+
+async def _clan_battle_join(interaction, battle_id):
+    battle = _find_clan_battle(interaction.guild_id, battle_id)
+    if battle is None:
+        await interaction.response.send_message(
+            "このクラン戦の記録が見つからないよ。", ephemeral=True)
+        return
+    participants = battle.setdefault("participants", [])
+    if any(str(p.get("id")) == str(interaction.user.id) for p in participants):
+        await interaction.response.send_message("もう参加表明してるよ。", ephemeral=True)
+        return
+    participants.append({"id": interaction.user.id,
+                         "name": interaction.user.display_name})
+    save_data()
+    await interaction.response.edit_message(
+        embed=build_clan_battle_embed(battle),
+        view=ClanBattleView(battle_id, battle))
+
+
+async def _clan_battle_cancel(interaction, battle_id):
+    battle = _find_clan_battle(interaction.guild_id, battle_id)
+    if battle is None:
+        await interaction.response.send_message(
+            "このクラン戦の記録が見つからないよ。", ephemeral=True)
+        return
+    participants = battle.setdefault("participants", [])
+    kept = [p for p in participants if str(p.get("id")) != str(interaction.user.id)]
+    if len(kept) == len(participants):
+        await interaction.response.send_message("参加表明してないよ。", ephemeral=True)
+        return
+    battle["participants"] = kept
+    save_data()
+    await interaction.response.edit_message(
+        embed=build_clan_battle_embed(battle),
+        view=ClanBattleView(battle_id, battle))
+
+
+class ClanBattleEditModal(discord.ui.Modal, title="クラン戦を修正"):
+    def __init__(self, battle_id, battle):
+        super().__init__()
+        self.battle_id = str(battle_id)
+        self.datetime_in = discord.ui.TextInput(
+            label="日時", default=battle.get("datetime", ""), max_length=50)
+        self.place_in = discord.ui.TextInput(
+            label="場所", default=battle.get("place", ""), max_length=100)
+        self.side_in = discord.ui.TextInput(
+            label="攻撃/防衛", default=battle.get("side", ""), max_length=10)
+        self.size_in = discord.ui.TextInput(
+            label="人数（例：12v12）", default=battle.get("size", ""), max_length=20)
+        self.opponent_in = discord.ui.TextInput(
+            label="相手クラン", default=battle.get("opponent", ""), max_length=100)
+        for item in (self.datetime_in, self.place_in, self.side_in,
+                     self.size_in, self.opponent_in):
+            self.add_item(item)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        battle = _find_clan_battle(interaction.guild_id, self.battle_id)
+        if battle is None:
+            await interaction.response.send_message(
+                "このクラン戦の記録が見つからないよ。", ephemeral=True)
+            return
+        side_text = str(self.side_in.value).strip()
+        if "防" in side_text or side_text.lower().startswith("def"):
+            side = "防衛"
+        elif "攻" in side_text or side_text.lower().startswith("att"):
+            side = "攻撃"
+        else:
+            await interaction.response.send_message(
+                "攻撃/防衛は「攻撃」か「防衛」で入れてね。", ephemeral=True)
+            return
+        size_text = str(self.size_in.value).strip()
+        m = re.search(r"(\d{1,2})\s*v(?:s)?\s*(\d{1,2})", size_text, re.I)
+        if m:
+            capacity = int(m.group(1))
+            size = f"{capacity}v{int(m.group(2))}"
+        elif size_text.isdigit():
+            capacity = int(size_text)
+            size = str(capacity)
+        else:
+            await interaction.response.send_message(
+                "人数は「12v12」の形で入れてね。", ephemeral=True)
+            return
+        battle["datetime"] = str(self.datetime_in.value).strip() or "不明"
+        battle["place"] = str(self.place_in.value).strip() or "不明"
+        battle["side"] = side
+        battle["size"] = size
+        battle["capacity"] = capacity
+        battle["opponent"] = _clean_opponent(str(self.opponent_in.value))
+        save_data()
+        embed = build_clan_battle_embed(battle)
+        view = ClanBattleView(self.battle_id, battle)
+        if interaction.message is not None:
+            await interaction.response.edit_message(embed=embed, view=view)
+        else:
+            await interaction.response.send_message(embed=embed, view=view)
+
+
+class ClanBattleJoinButton(discord.ui.DynamicItem[discord.ui.Button],
+                           template=r"clanbattle:join:(?P<battle_id>[A-Za-z0-9_-]+)"):
+    def __init__(self, battle_id, label="参加する"):
+        super().__init__(discord.ui.Button(
+            label=label, style=discord.ButtonStyle.success,
+            custom_id=f"clanbattle:join:{battle_id}"))
+        self.battle_id = str(battle_id)
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(match["battle_id"])
+
+    async def callback(self, interaction: discord.Interaction):
+        await _clan_battle_join(interaction, self.battle_id)
+
+
+class ClanBattleCancelButton(discord.ui.DynamicItem[discord.ui.Button],
+                             template=r"clanbattle:cancel:(?P<battle_id>[A-Za-z0-9_-]+)"):
+    def __init__(self, battle_id):
+        super().__init__(discord.ui.Button(
+            label="取り消す", style=discord.ButtonStyle.secondary,
+            custom_id=f"clanbattle:cancel:{battle_id}"))
+        self.battle_id = str(battle_id)
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(match["battle_id"])
+
+    async def callback(self, interaction: discord.Interaction):
+        await _clan_battle_cancel(interaction, self.battle_id)
+
+
+class ClanBattleEditButton(discord.ui.DynamicItem[discord.ui.Button],
+                           template=r"clanbattle:edit:(?P<battle_id>[A-Za-z0-9_-]+)"):
+    def __init__(self, battle_id):
+        super().__init__(discord.ui.Button(
+            label="修正", style=discord.ButtonStyle.secondary,
+            custom_id=f"clanbattle:edit:{battle_id}"))
+        self.battle_id = str(battle_id)
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(match["battle_id"])
+
+    async def callback(self, interaction: discord.Interaction):
+        battle = _find_clan_battle(interaction.guild_id, self.battle_id)
+        if battle is None:
+            await interaction.response.send_message(
+                "このクラン戦の記録が見つからないよ。", ephemeral=True)
+            return
+        await interaction.response.send_modal(
+            ClanBattleEditModal(self.battle_id, battle))
+
+
+class ClanBattleView(discord.ui.View):
+    """参加表明ボタン。DynamicItemなのでBot再起動後も効く。"""
+
+    def __init__(self, battle_id, battle=None):
+        super().__init__(timeout=None)
+        capacity = int((battle or {}).get("capacity") or 0)
+        count = len((battle or {}).get("participants") or [])
+        label = "補欠で参加" if capacity and count >= capacity else "参加する"
+        self.add_item(ClanBattleJoinButton(battle_id, label=label))
+        self.add_item(ClanBattleCancelButton(battle_id))
+        self.add_item(ClanBattleEditButton(battle_id))
+
+
+async def handle_clan_battle_screenshot(message):
+    """画像添付をOCRし、クラン戦画面なら戦闘ごとにEmbedを投稿する。"""
+    battles_store = clan_battles_data(message.guild.id)
+    index = 0
+    for att in message.attachments[:4]:
+        content_type = att.content_type or ""
+        filename = (att.filename or "").lower()
+        if not (content_type.startswith("image/")
+                or filename.endswith((".png", ".jpg", ".jpeg", ".webp"))):
+            continue
+        if att.size and att.size > 20 * 1024 * 1024:
+            continue
+        try:
+            image_bytes = await att.read()
+        except discord.HTTPException:
+            continue
+        battles = await asyncio.to_thread(_ocr_clan_battles_sync, image_bytes)
+        for battle in battles:
+            index += 1
+            battle_id = f"{message.id:x}-{index}"
+            if battle_id in battles_store:
+                continue
+            battle["channel_id"] = message.channel.id
+            battle["source_message_id"] = message.id
+            battle["created"] = datetime.now(JST).isoformat(timespec="seconds")
+            battles_store[battle_id] = battle
+            save_data()
+            try:
+                msg = await message.channel.send(
+                    embed=build_clan_battle_embed(battle),
+                    view=ClanBattleView(battle_id, battle))
+            except discord.HTTPException as e:
+                print(f"クラン戦Embedの投稿に失敗したよ（{e}）")
+                del battles_store[battle_id]
+                save_data()
+                continue
+            battle["message_id"] = msg.id
+            save_data()
+
+
 bot.tree.add_command(decoder)
 bot.tree.add_command(base)
 bot.tree.add_command(highland)
@@ -959,6 +1440,8 @@ async def on_ready():
         bot.add_view(DecoderBoardButtons())
         bot.add_view(BaseBoardButtons())
         bot.add_view(HighlandButtons())
+        bot.add_dynamic_items(ClanBattleJoinButton, ClanBattleCancelButton,
+                              ClanBattleEditButton)
         _view_registered = True
     if not _auto_update_started:
         _auto_update_started = True
@@ -993,6 +1476,9 @@ async def on_message(message):
     board channel/thread, move the board under their message."""
     if message.guild is None or message.author.bot:
         return
+    if message.attachments:
+        # クラン戦スクショなら参加表明リストを出す（普通の画像には反応しない）
+        asyncio.create_task(handle_clan_battle_screenshot(message))
     g = guild_data(message.guild.id)
     board = g["decoder_channels"].get(str(message.channel.id))
     base_board = g.get("base_board")
@@ -1070,6 +1556,7 @@ MAP_ADDRESSES_PATH = os.path.join(BASE, "map_addresses.json")
 # 新しいものを先頭に追記する。履歴モーダルの「更新履歴」タブに表示される。
 # date は "YYYY-MM-DD HH:MM" 形式で時刻まで書くこと（今後の追記も同様）。
 CHANGELOG = [
+    {"date": "2026-12-27 18:35", "text": "クラン戦スクショを貼ると自動でリスト化して参加表明できるように追加"},
     {"date": "2026-12-27 04:42", "text": "デコーダー管理の記録をチャットごとに分けるように変更（既存の記録は今の集計表に引き継ぎ）"},
     {"date": "2026-12-27 00:42", "text": "土地一覧はメモを上・住民名を下に両方表示するように修正"},
     {"date": "2026-12-26 09:11", "text": "住所リストに手動登録したHighlandsの名前も土地一覧に表示されるように修正"},
