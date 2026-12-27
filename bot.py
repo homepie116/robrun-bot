@@ -887,6 +887,38 @@ _ocr_lock = _threading.Lock()
 _ocr_install_lock = _threading.Lock()
 _ocr_install_async_lock = asyncio.Lock()
 
+# 診断用: 直近のクラン戦スクショ処理状態（メモリのみ、秘密情報は含めない）。
+# GET /api/ocr-status で確認できる。
+_ocr_status_lock = _threading.Lock()
+_ocr_status = {
+    "stage": "未受信",          # 受信/準備中/インストール中/OCR中/完了/失敗
+    "received_at": None,        # 最後に画像を受けた時刻（JST）
+    "updated_at": None,
+    "channel_id": None,
+    "guild_id": None,
+    "message_id": None,
+    "error": "",
+    "detail": "",
+    "reaction": None,           # 👀リアクション: ok / failed
+    "reaction_error": "",
+    "battles_found": 0,         # 読み取れた件数
+    "posted": 0,                # 投稿できた件数
+    "libs_available": False,    # OCRライブラリ有無（取得時に再判定）
+}
+
+
+def _set_ocr_status(**kw):
+    with _ocr_status_lock:
+        _ocr_status.update(kw)
+        _ocr_status["updated_at"] = datetime.now(JST).isoformat(timespec="seconds")
+
+
+def _get_ocr_status():
+    with _ocr_status_lock:
+        status = dict(_ocr_status)
+    status["libs_available"] = _ocr_libs_available()
+    return status
+
 
 def _ocr_libs_available():
     try:
@@ -1117,14 +1149,14 @@ def parse_clan_battles(raw_ocr, image=None, image_size=None):
 
 
 def _ocr_clan_battles_sync(image_bytes):
-    """OCRを実行してクラン戦リストを返す。失敗したら空リスト（Botは落とさない）。"""
+    """OCRを実行して (クラン戦リスト, エラー概要) を返す。Botは落とさない。"""
     global _ocr_engine
     try:
         from PIL import Image
         from rapidocr_onnxruntime import RapidOCR
     except Exception as e:
         print(f"クラン戦OCR: ライブラリが未導入のためスキップ（{e}）")
-        return []
+        return [], f"OCRライブラリ未導入: {e}"[:300]
     with _ocr_lock:  # エンジンを使い回し、同時実行でメモリを圧迫しない
         try:
             if _ocr_engine is None:
@@ -1144,10 +1176,10 @@ def _ocr_clan_battles_sync(image_bytes):
             # JPEG再圧縮だと青い相手クラン名が潰れて読み落とすためPNGで渡す
             img.save(buf, format="PNG")
             result, _elapse = _ocr_engine(buf.getvalue())
-            return parse_clan_battles(result, image=img)
-        except Exception:
+            return parse_clan_battles(result, image=img), ""
+        except Exception as e:
             traceback.print_exc()
-            return []
+            return [], f"OCR失敗: {type(e).__name__}: {e}"[:300]
 
 
 def clan_battles_data(guild_id):
@@ -1358,7 +1390,8 @@ class ClanBattleView(discord.ui.View):
 
 
 async def handle_clan_battle_screenshot(message):
-    """画像添付をOCRし、クラン戦画面なら戦闘ごとにEmbedを投稿する。"""
+    """画像添付をOCRし、クラン戦画面なら戦闘ごとにEmbedを投稿する。
+    処理状態は _ocr_status に記録し、GET /api/ocr-status で確認できる。"""
     image_atts = []
     for att in message.attachments[:4]:
         content_type = att.content_type or ""
@@ -1371,60 +1404,111 @@ async def handle_clan_battle_screenshot(message):
         image_atts.append(att)
     if not image_atts:
         return
-    if not _ocr_libs_available():
-        # 未導入ならBot自身でpip installしてから続行する（同時実行は1回だけ）
-        async with _ocr_install_async_lock:
-            if not _ocr_libs_available():
-                notice = None
-                try:
-                    notice = await message.channel.send(
-                        "読み取りの準備中…少し待ってね（初回だけ数分かかるかも）")
-                except discord.HTTPException:
-                    pass
-                ok, reason = await asyncio.to_thread(_ensure_ocr_libs_sync)
-                if not ok:
+    _set_ocr_status(
+        stage="受信",
+        received_at=datetime.now(JST).isoformat(timespec="seconds"),
+        channel_id=str(message.channel.id),
+        guild_id=str(message.guild.id) if message.guild else None,
+        message_id=str(message.id),
+        error="", detail="", reaction=None, reaction_error="",
+        battles_found=0, posted=0)
+    # 受け取った合図に👀を付ける（付けられなくても処理は続行）
+    try:
+        await message.add_reaction("👀")
+        _set_ocr_status(reaction="ok")
+    except Exception as e:
+        _set_ocr_status(reaction="failed",
+                        reaction_error=f"{type(e).__name__}: {e}"[:300])
+    try:
+        if not _ocr_libs_available():
+            _set_ocr_status(stage="準備中",
+                            detail="OCRライブラリ未導入のため準備する")
+            # 未導入ならBot自身でpip installしてから続行する（同時実行は1回だけ）
+            async with _ocr_install_async_lock:
+                if not _ocr_libs_available():
+                    notice = None
                     try:
-                        await message.channel.send(
-                            f"読み取りの準備に失敗しちゃった（{reason}）。"
-                            "もう一度スクショを貼ってみて")
-                    except discord.HTTPException:
-                        pass
-                    return
-                if notice is not None:
-                    try:
-                        await notice.delete()
-                    except discord.HTTPException:
-                        pass
-    battles_store = clan_battles_data(message.guild.id)
-    index = 0
-    for att in image_atts:
-        try:
-            image_bytes = await att.read()
-        except discord.HTTPException:
-            continue
-        battles = await asyncio.to_thread(_ocr_clan_battles_sync, image_bytes)
-        for battle in battles:
-            index += 1
-            battle_id = f"{message.id:x}-{index}"
-            if battle_id in battles_store:
-                continue
-            battle["channel_id"] = message.channel.id
-            battle["source_message_id"] = message.id
-            battle["created"] = datetime.now(JST).isoformat(timespec="seconds")
-            battles_store[battle_id] = battle
-            save_data()
+                        notice = await message.channel.send(
+                            "読み取りの準備中…少し待ってね（初回だけ数分かかるかも）")
+                    except Exception as e:
+                        _set_ocr_status(
+                            detail=f"準備中メッセージの投稿に失敗（権限不足かも）: {e}"[:300])
+                    _set_ocr_status(stage="インストール中")
+                    ok, reason = await asyncio.to_thread(_ensure_ocr_libs_sync)
+                    if not ok:
+                        _set_ocr_status(stage="失敗",
+                                        error=f"インストール失敗: {reason}"[:300])
+                        try:
+                            await message.channel.send(
+                                f"読み取りの準備に失敗しちゃった（{reason}）。"
+                                "もう一度スクショを貼ってみて")
+                        except Exception as e:
+                            _set_ocr_status(
+                                detail=f"失敗メッセージの投稿にも失敗: {e}"[:300])
+                        return
+                    if notice is not None:
+                        try:
+                            await notice.delete()
+                        except discord.HTTPException:
+                            pass
+        battles_store = clan_battles_data(message.guild.id)
+        index = 0
+        found = 0
+        posted = 0
+        errors = []
+        for att in image_atts:
             try:
-                msg = await message.channel.send(
-                    embed=build_clan_battle_embed(battle),
-                    view=ClanBattleView(battle_id, battle))
-            except discord.HTTPException as e:
-                print(f"クラン戦Embedの投稿に失敗したよ（{e}）")
-                del battles_store[battle_id]
-                save_data()
+                image_bytes = await att.read()
+            except Exception as e:
+                errors.append(f"添付画像の取得に失敗: {type(e).__name__}: {e}")
                 continue
-            battle["message_id"] = msg.id
-            save_data()
-
+            _set_ocr_status(stage="OCR中", battles_found=found, posted=posted)
+            battles, ocr_error = await asyncio.to_thread(
+                _ocr_clan_battles_sync, image_bytes)
+            if ocr_error:
+                errors.append(ocr_error)
+            found += len(battles)
+            _set_ocr_status(battles_found=found)
+            for battle in battles:
+                index += 1
+                battle_id = f"{message.id:x}-{index}"
+                if battle_id in battles_store:
+                    continue
+                battle["channel_id"] = message.channel.id
+                battle["source_message_id"] = message.id
+                battle["created"] = datetime.now(JST).isoformat(timespec="seconds")
+                battles_store[battle_id] = battle
+                save_data()
+                try:
+                    msg = await message.channel.send(
+                        embed=build_clan_battle_embed(battle),
+                        view=ClanBattleView(battle_id, battle))
+                except Exception as e:
+                    # 権限不足（Missing Access等）もここで分かるように記録する
+                    print(f"クラン戦Embedの投稿に失敗したよ（{e}）")
+                    errors.append(
+                        f"投稿失敗（権限不足かも）: {type(e).__name__}: {e}")
+                    del battles_store[battle_id]
+                    save_data()
+                    continue
+                battle["message_id"] = msg.id
+                save_data()
+                posted += 1
+                _set_ocr_status(posted=posted)
+        if errors:
+            _set_ocr_status(stage="失敗", battles_found=found, posted=posted,
+                            error=" / ".join(errors)[:500],
+                            detail=f"読み取り{found}件・投稿{posted}件")
+        elif found == 0:
+            _set_ocr_status(stage="完了", battles_found=0, posted=0, error="",
+                            detail="クラン戦画面として読み取れなかった（0件）")
+        else:
+            _set_ocr_status(stage="完了", battles_found=found, posted=posted,
+                            error="", detail=f"読み取り{found}件・投稿{posted}件")
+    except Exception as e:
+        traceback.print_exc()
+        _set_ocr_status(stage="失敗",
+                        error=f"{type(e).__name__}: {e}"[:500])
 
 bot.tree.add_command(decoder)
 bot.tree.add_command(base)
@@ -1628,6 +1712,7 @@ MAP_ADDRESSES_PATH = os.path.join(BASE, "map_addresses.json")
 # 新しいものを先頭に追記する。履歴モーダルの「更新履歴」タブに表示される。
 # date は "YYYY-MM-DD HH:MM" 形式で時刻まで書くこと（今後の追記も同様）。
 CHANGELOG = [
+    {"date": "2026-12-27 18:43", "text": "クラン戦スクショを受け取ったら👀リアクションを付け、処理状態を確認できるように追加"},
     {"date": "2026-12-27 18:40", "text": "クラン戦スクショの読み取り部品が無い時はBotが自動で用意してから読み取るように修正"},
     {"date": "2026-12-27 18:35", "text": "クラン戦スクショを貼ると自動でリスト化して参加表明できるように追加"},
     {"date": "2026-12-27 04:42", "text": "デコーダー管理の記録をチャットごとに分けるように変更（既存の記録は今の集計表に引き継ぎ）"},
@@ -2752,6 +2837,11 @@ async def _map_api_version(request):
     return _map_json({"version": "2026-12-25-autoupdate-ok"})
 
 
+async def _map_api_ocr_status(request):
+    # クラン戦スクショOCRの直近の処理状態（診断用、秘密情報なし）
+    return _map_json(_get_ocr_status())
+
+
 def _map_session_user(body):
     if not isinstance(body, dict):
         return None
@@ -3113,6 +3203,7 @@ async def start_map_server():
         app.router.add_get("/map-bg.png", _map_bg)
         app.router.add_get("/api/data", _map_api_data)
         app.router.add_get("/api/version", _map_api_version)
+        app.router.add_get("/api/ocr-status", _map_api_ocr_status)
         app.router.add_get("/auth/login", _map_auth_login)
         app.router.add_get("/auth/callback", _map_auth_callback)
         app.router.add_post("/api/session", _map_api_session)
