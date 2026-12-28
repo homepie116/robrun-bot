@@ -1721,9 +1721,9 @@ WAR_DISTRICTS = {
     "Redstone", "Fairfield", "Rustvale", "Loneford", "Cascadas",
 }
 
-# 抗争開始時刻（JST）。店は4時間ごと、地区は深夜の4枠。
+# 抗争開始時刻（JST）。店は4時間ごと、地区は11:00の1枠。
 WAR_BUSINESS_TIMES = ["09:30", "13:30", "17:30", "21:30", "01:30", "05:30"]
-WAR_DISTRICT_TIMES = ["03:00", "03:30", "04:00", "04:30"]
+WAR_DISTRICT_TIMES = ["11:00"]
 
 
 class ClanBattleRegisterModal(discord.ui.Modal, title="クラン戦を登録"):
@@ -2189,6 +2189,7 @@ MAP_ADDRESSES_PATH = os.path.join(BASE, "map_addresses.json")
 # 新しいものを先頭に追記する。履歴モーダルの「更新履歴」タブに表示される。
 # date は "YYYY-MM-DD HH:MM" 形式で時刻まで書くこと（今後の追記も同様）。
 CHANGELOG = [
+    {"date": "2026-12-28 15:32", "text": "地区のクラン戦の時刻候補を11:00だけに変更"},
     {"date": "2026-12-28 10:31", "text": "同じ日時のクラン戦には一人1つだけ参加可能に変更（別の戦闘に参加すると移動）"},
     {"date": "2026-12-28 10:29", "text": "クラン戦登録の日時も選択式に変更（日付→時刻を選んで、相手・攻撃/防衛だけ入力）"},
     {"date": "2026-12-28 10:28", "text": "クラン戦登録を選択式に変更（人数→場所を選んで、日時・相手・攻撃/防衛だけ入力）"},
