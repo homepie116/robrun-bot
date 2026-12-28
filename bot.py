@@ -1644,23 +1644,45 @@ def _war_last_inputs(guild_id, user_id):
     return vals if isinstance(vals, dict) else {}
 
 
-class ClanBattleRegisterModal(discord.ui.Modal, title="クラン戦を登録"):
-    """手入力登録。送信のたびに1件投稿する。
-    日時・人数・攻撃/防衛は前回の値を初期値に入れて繰り返し入力を減らす。"""
+# クラン戦の場所リスト（人数ごと）。登録は選択式で、自由入力は修正モーダルのみ。
+WAR_PLACES = {
+    "12v12": [
+        "Looty Bay Bank", "Art Gallery", "Grand Hotel",
+        "Highlands", "Rivertown", "Fallrock", "El Peso", "Dustbowl",
+        "Redstone", "Fairfield", "Rustvale", "Loneford", "Cascadas",
+    ],
+    "6v6": [
+        "Gas Station", "Strip Club",
+        "Jewelry Store: East", "Jewelry Store: West",
+    ],
+    "3v3": [
+        "Ocean Breeze Café", "Rusty Burgers Café",
+        "Pharmacy: West", "Pharmacy: East",
+        "Convenience Store: West", "Convenience Store: East",
+        "Convenience Store: Bridge",
+        "Gun Shop: East", "Gun Shop: West",
+        "Equipment Store: East", "Equipment Store: West",
+        "Seasons Hotel", "Reef Hotel",
+        "Electronics Store: West", "Electronics Store: East",
+    ],
+}
 
-    def __init__(self, source_message_id=None, defaults=None):
-        super().__init__()
+
+class ClanBattleRegisterModal(discord.ui.Modal, title="クラン戦を登録"):
+    """選択式登録の最後の入力。場所・人数は選択で決まっているので
+    モーダルは日時・相手クラン・攻撃/防衛だけ。
+    日時は前回の値を初期値に入れて繰り返し入力を減らす。"""
+
+    def __init__(self, place, size, source_message_id=None, defaults=None):
+        super().__init__(title=f"{size} {place}"[:45])
+        self.place = place
+        self.size = size
+        self.capacity = int(size.split("v")[0])
         self.source_message_id = source_message_id
         defaults = defaults or {}
         self.datetime_in = discord.ui.TextInput(
             label="日時", placeholder="例：12/28 21:00", max_length=50,
             required=False, default=defaults.get("datetime") or None)
-        self.place_in = discord.ui.TextInput(
-            label="場所", placeholder="例：LOOTY BAY BANK", max_length=100,
-            required=False)
-        self.size_in = discord.ui.TextInput(
-            label="人数（例：12v12）", placeholder="12v12", max_length=20,
-            required=False, default=defaults.get("size") or None)
         self.opponent_in = discord.ui.TextInput(
             label="相手クラン", placeholder="例：[HAMA] HAMAS", max_length=100,
             required=False)
@@ -1668,8 +1690,7 @@ class ClanBattleRegisterModal(discord.ui.Modal, title="クラン戦を登録"):
             label="攻撃/防衛（空欄なら攻撃）", placeholder="攻撃 / 防衛",
             max_length=10, required=False,
             default=defaults.get("side") or None)
-        for item in (self.datetime_in, self.place_in, self.size_in,
-                     self.opponent_in, self.side_in):
+        for item in (self.datetime_in, self.opponent_in, self.side_in):
             self.add_item(item)
 
     async def on_submit(self, interaction: discord.Interaction):
@@ -1684,23 +1705,12 @@ class ClanBattleRegisterModal(discord.ui.Modal, title="クラン戦を登録"):
                 "攻撃/防衛は「攻撃」か「防衛」で入れてね（空欄でもいいよ）。",
                 ephemeral=True)
             return
-        size_text = str(self.size_in.value or "").strip()
-        if size_text:
-            parsed_size = _parse_battle_size(size_text)
-            if parsed_size is None:
-                await interaction.response.send_message(
-                    "人数は「12v12」の形で入れてね（空欄でもいいよ）。",
-                    ephemeral=True)
-                return
-            size, capacity = parsed_size
-        else:
-            size, capacity = "不明", 0
         battle = {
             "datetime": str(self.datetime_in.value or "").strip() or "不明",
-            "place": str(self.place_in.value or "").strip() or "不明",
+            "place": self.place,
             "side": side,
-            "size": size,
-            "capacity": capacity,
+            "size": self.size,
+            "capacity": self.capacity,
             "opponent": _clean_opponent(str(self.opponent_in.value or "")),
             "participants": [],
             "manual": True,
@@ -1712,7 +1722,7 @@ class ClanBattleRegisterModal(discord.ui.Modal, title="クラン戦を登録"):
         guild_data(interaction.guild_id).setdefault(
             "war_last_inputs", {})[str(interaction.user.id)] = {
                 "datetime": battle["datetime"] if battle["datetime"] != "不明" else "",
-                "size": size if capacity else "",
+                "size": self.size,
                 "side": side,
             }
         battle_id = f"m{interaction.id:x}"
@@ -1734,12 +1744,74 @@ class ClanBattleRegisterModal(discord.ui.Modal, title="クラン戦を登録"):
             except Exception:
                 pass
             return
+        # 選択用の本人だけに見えるメッセージは片付ける
+        if interaction.message is not None:
+            try:
+                await interaction.message.delete()
+            except Exception:
+                pass
         try:
             msg = await interaction.original_response()
             battle["message_id"] = msg.id
             save_data()
         except Exception:
             pass
+
+
+class ClanBattlePlaceSelect(discord.ui.Select):
+    """人数に合った場所のセレクトメニュー。選ぶと登録モーダルが開く。"""
+
+    def __init__(self, size, source_message_id=None):
+        self.size = size
+        self.source_message_id = source_message_id
+        super().__init__(
+            placeholder=f"{size} の場所を選んでね",
+            options=[discord.SelectOption(label=place, value=place)
+                     for place in WAR_PLACES[size]])
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(ClanBattleRegisterModal(
+            self.values[0], self.size, self.source_message_id,
+            defaults=_war_last_inputs(interaction.guild_id,
+                                      interaction.user.id)))
+
+
+class ClanBattlePlaceView(discord.ui.View):
+    def __init__(self, size, source_message_id=None):
+        super().__init__(timeout=300)
+        self.add_item(ClanBattlePlaceSelect(size, source_message_id))
+
+
+class ClanBattleSizeButton(discord.ui.Button):
+    def __init__(self, size, source_message_id=None):
+        super().__init__(label=size, style=discord.ButtonStyle.primary)
+        self.size = size
+        self.source_message_id = source_message_id
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.edit_message(
+            content=f"{self.size} の場所を選んでね",
+            view=ClanBattlePlaceView(self.size, self.source_message_id))
+
+
+class ClanBattleSizeView(discord.ui.View):
+    """登録の最初の人数選択（3v3/6v6/12v12）。"""
+
+    def __init__(self, source_message_id=None):
+        super().__init__(timeout=300)
+        for size in ("3v3", "6v6", "12v12"):
+            self.add_item(ClanBattleSizeButton(size, source_message_id))
+
+
+async def _start_clan_battle_register(interaction, source_message_id=None):
+    """人数選択を本人だけに見える形で出す。"""
+    if interaction.guild_id is None:
+        await interaction.response.send_message(
+            "サーバーのチャンネルで登録してね。", ephemeral=True)
+        return
+    await interaction.response.send_message(
+        "人数を選んでね", view=ClanBattleSizeView(source_message_id),
+        ephemeral=True)
 
 
 class ClanBattleRegisterButton(
@@ -1758,10 +1830,7 @@ class ClanBattleRegisterButton(
         return cls(match["source_id"])
 
     async def callback(self, interaction: discord.Interaction):
-        await interaction.response.send_modal(ClanBattleRegisterModal(
-            self.source_id,
-            defaults=_war_last_inputs(interaction.guild_id,
-                                      interaction.user.id)))
+        await _start_clan_battle_register(interaction, self.source_id)
 
 
 class ClanBattleRegisterView(discord.ui.View):
@@ -1774,11 +1843,10 @@ class ClanBattleRegisterView(discord.ui.View):
 war = app_commands.Group(name="war", description="クラン戦の参加表明")
 
 
-@war.command(name="add", description="クラン戦を登録する（入力欄が開く）")
+@war.command(name="add", description="クラン戦を登録する（人数と場所を選ぶ）")
 @app_commands.guild_only()
 async def war_add(interaction: discord.Interaction):
-    await interaction.response.send_modal(ClanBattleRegisterModal(
-        defaults=_war_last_inputs(interaction.guild_id, interaction.user.id)))
+    await _start_clan_battle_register(interaction)
 
 
 @war.command(name="board",
@@ -1787,7 +1855,7 @@ async def war_add(interaction: discord.Interaction):
 async def war_board(interaction: discord.Interaction):
     try:
         await interaction.channel.send(
-            "クラン戦の登録はこちら。ボタンを押して入力してね"
+            "クラン戦の登録はこちら。ボタンを押して人数と場所を選んでね"
             "（複数件は繰り返し押せるよ）",
             view=ClanBattleRegisterView(interaction.id))
     except discord.Forbidden:
@@ -2003,6 +2071,7 @@ MAP_ADDRESSES_PATH = os.path.join(BASE, "map_addresses.json")
 # 新しいものを先頭に追記する。履歴モーダルの「更新履歴」タブに表示される。
 # date は "YYYY-MM-DD HH:MM" 形式で時刻まで書くこと（今後の追記も同様）。
 CHANGELOG = [
+    {"date": "2026-12-28 10:28", "text": "クラン戦登録を選択式に変更（人数→場所を選んで、日時・相手・攻撃/防衛だけ入力）"},
     {"date": "2026-12-28 10:20", "text": "クラン戦登録を手動入力に変更（/war add・/war boardの登録ボタン、スクショには反応しない）"},
     {"date": "2026-12-28 10:19", "text": "クラン戦はスクショを貼ると「クラン戦を登録」ボタンから手入力で登録できるように追加（参加表明・補欠表示付き）"},
     {"date": "2026-12-28 06:21", "text": "クラン戦スクショ読み取り部品の自動インストールを停止（Bot・マップ安定のため）"},
