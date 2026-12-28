@@ -1635,27 +1635,39 @@ class ClanBattleView(discord.ui.View):
         self.add_item(ClanBattleEditButton(battle_id))
 
 
-class ClanBattleRegisterModal(discord.ui.Modal, title="クラン戦を登録"):
-    """OCR部品が無い時の手入力登録。送信のたびに1件投稿する。"""
+def _war_last_inputs(guild_id, user_id):
+    """前回の登録入力（日時・人数・攻撃/防衛）。次回の初期値に使う。"""
+    if guild_id is None:
+        return {}
+    last = guild_data(guild_id).get("war_last_inputs") or {}
+    vals = last.get(str(user_id)) or {}
+    return vals if isinstance(vals, dict) else {}
 
-    def __init__(self, source_message_id=None):
+
+class ClanBattleRegisterModal(discord.ui.Modal, title="クラン戦を登録"):
+    """手入力登録。送信のたびに1件投稿する。
+    日時・人数・攻撃/防衛は前回の値を初期値に入れて繰り返し入力を減らす。"""
+
+    def __init__(self, source_message_id=None, defaults=None):
         super().__init__()
         self.source_message_id = source_message_id
+        defaults = defaults or {}
         self.datetime_in = discord.ui.TextInput(
             label="日時", placeholder="例：12/28 21:00", max_length=50,
-            required=False)
+            required=False, default=defaults.get("datetime") or None)
         self.place_in = discord.ui.TextInput(
             label="場所", placeholder="例：LOOTY BAY BANK", max_length=100,
             required=False)
         self.size_in = discord.ui.TextInput(
             label="人数（例：12v12）", placeholder="12v12", max_length=20,
-            required=False)
+            required=False, default=defaults.get("size") or None)
         self.opponent_in = discord.ui.TextInput(
             label="相手クラン", placeholder="例：[HAMA] HAMAS", max_length=100,
             required=False)
         self.side_in = discord.ui.TextInput(
             label="攻撃/防衛（空欄なら攻撃）", placeholder="攻撃 / 防衛",
-            max_length=10, required=False)
+            max_length=10, required=False,
+            default=defaults.get("side") or None)
         for item in (self.datetime_in, self.place_in, self.size_in,
                      self.opponent_in, self.side_in):
             self.add_item(item)
@@ -1696,6 +1708,13 @@ class ClanBattleRegisterModal(discord.ui.Modal, title="クラン戦を登録"):
             "source_message_id": self.source_message_id,
             "created": datetime.now(JST).isoformat(timespec="seconds"),
         }
+        # 次回登録の初期値として覚える（場所・相手は毎回違うので覚えない）
+        guild_data(interaction.guild_id).setdefault(
+            "war_last_inputs", {})[str(interaction.user.id)] = {
+                "datetime": battle["datetime"] if battle["datetime"] != "不明" else "",
+                "size": size if capacity else "",
+                "side": side,
+            }
         battle_id = f"m{interaction.id:x}"
         battles_store = clan_battles_data(interaction.guild_id)
         battles_store[battle_id] = battle
@@ -1739,8 +1758,10 @@ class ClanBattleRegisterButton(
         return cls(match["source_id"])
 
     async def callback(self, interaction: discord.Interaction):
-        await interaction.response.send_modal(
-            ClanBattleRegisterModal(self.source_id))
+        await interaction.response.send_modal(ClanBattleRegisterModal(
+            self.source_id,
+            defaults=_war_last_inputs(interaction.guild_id,
+                                      interaction.user.id)))
 
 
 class ClanBattleRegisterView(discord.ui.View):
@@ -1749,131 +1770,41 @@ class ClanBattleRegisterView(discord.ui.View):
         self.add_item(ClanBattleRegisterButton(source_id))
 
 
-def _is_highland_screenshot(message):
-    """Highlandsボードの「番号+画像」保存と競合しないよう判定する。"""
-    if message.guild is None:
-        return False
-    highland_board = guild_data(message.guild.id).get("highland_board")
-    if not highland_board or highland_board.get("channel_id") != message.channel.id:
-        return False
-    m = re.match(r"^(\d{1,2})\b", (message.content or "").strip())
-    return bool(m and 1 <= int(m.group(1)) <= 51)
+# ---- クラン戦コマンド（手動入力） ----
+war = app_commands.Group(name="war", description="クラン戦の参加表明")
 
 
-async def handle_clan_battle_screenshot(message):
-    """画像添付をOCRし、クラン戦画面なら戦闘ごとにEmbedを投稿する。
-    処理状態は _ocr_status に記録し、GET /api/ocr-status で確認できる。"""
-    image_atts = []
-    for att in message.attachments[:4]:
-        content_type = att.content_type or ""
-        filename = (att.filename or "").lower()
-        if not (content_type.startswith("image/")
-                or filename.endswith((".png", ".jpg", ".jpeg", ".webp"))):
-            continue
-        if att.size and att.size > 20 * 1024 * 1024:
-            continue
-        image_atts.append(att)
-    if not image_atts:
-        return
-    if _is_highland_screenshot(message):
-        # Highlandsの「番号+画像」保存に任せて、こちらでは反応しない
-        return
-    _set_ocr_status(
-        stage="受信",
-        received_at=datetime.now(JST).isoformat(timespec="seconds"),
-        channel_id=str(message.channel.id),
-        guild_id=str(message.guild.id) if message.guild else None,
-        message_id=str(message.id),
-        error="", detail="", reaction=None, reaction_error="",
-        battles_found=0, posted=0)
-    # 受け取った合図に👀を付ける（付けられなくても処理は続行）
+@war.command(name="add", description="クラン戦を登録する（入力欄が開く）")
+@app_commands.guild_only()
+async def war_add(interaction: discord.Interaction):
+    await interaction.response.send_modal(ClanBattleRegisterModal(
+        defaults=_war_last_inputs(interaction.guild_id, interaction.user.id)))
+
+
+@war.command(name="board",
+             description="「クラン戦を登録」ボタン付きメッセージを置く")
+@app_commands.guild_only()
+async def war_board(interaction: discord.Interaction):
     try:
-        await message.add_reaction("👀")
-        _set_ocr_status(reaction="ok")
-    except Exception as e:
-        _set_ocr_status(reaction="failed",
-                        reaction_error=f"{type(e).__name__}: {e}"[:300])
-    try:
-        if not _ocr_libs_available():
-            # 自動インストールはしない（CPU/容量でBot・マップを巻き込むため）。
-            # 代わりに手入力登録ボタンを出す。押さなければ何も起きず、
-            # 複数件はボタンを繰り返し押して登録できる。
-            try:
-                await message.channel.send(
-                    "クラン戦のスクショなら、ボタンから登録してね"
-                    "（複数件は繰り返し押せるよ）",
-                    view=ClanBattleRegisterView(message.id))
-                _set_ocr_status(
-                    stage="完了", error="",
-                    detail="OCRライブラリ未導入のため手入力登録ボタンを投稿")
-            except Exception as e:
-                _set_ocr_status(
-                    stage="失敗",
-                    error=f"{type(e).__name__}: {e}"[:500],
-                    detail="手入力登録ボタンの投稿に失敗（権限不足かも）")
-            return
-        battles_store = clan_battles_data(message.guild.id)
-        index = 0
-        found = 0
-        posted = 0
-        errors = []
-        for att in image_atts:
-            try:
-                image_bytes = await att.read()
-            except Exception as e:
-                errors.append(f"添付画像の取得に失敗: {type(e).__name__}: {e}")
-                continue
-            _set_ocr_status(stage="OCR中", battles_found=found, posted=posted)
-            battles, ocr_error = await asyncio.to_thread(
-                _ocr_clan_battles_sync, image_bytes)
-            if ocr_error:
-                errors.append(ocr_error)
-            found += len(battles)
-            _set_ocr_status(battles_found=found)
-            for battle in battles:
-                index += 1
-                battle_id = f"{message.id:x}-{index}"
-                if battle_id in battles_store:
-                    continue
-                battle["channel_id"] = message.channel.id
-                battle["source_message_id"] = message.id
-                battle["created"] = datetime.now(JST).isoformat(timespec="seconds")
-                battles_store[battle_id] = battle
-                save_data()
-                try:
-                    msg = await message.channel.send(
-                        embed=build_clan_battle_embed(battle),
-                        view=ClanBattleView(battle_id, battle))
-                except Exception as e:
-                    # 権限不足（Missing Access等）もここで分かるように記録する
-                    print(f"クラン戦Embedの投稿に失敗したよ（{e}）")
-                    errors.append(
-                        f"投稿失敗（権限不足かも）: {type(e).__name__}: {e}")
-                    del battles_store[battle_id]
-                    save_data()
-                    continue
-                battle["message_id"] = msg.id
-                save_data()
-                posted += 1
-                _set_ocr_status(posted=posted)
-        if errors:
-            _set_ocr_status(stage="失敗", battles_found=found, posted=posted,
-                            error=" / ".join(errors)[:500],
-                            detail=f"読み取り{found}件・投稿{posted}件")
-        elif found == 0:
-            _set_ocr_status(stage="完了", battles_found=0, posted=0, error="",
-                            detail="クラン戦画面として読み取れなかった（0件）")
-        else:
-            _set_ocr_status(stage="完了", battles_found=found, posted=posted,
-                            error="", detail=f"読み取り{found}件・投稿{posted}件")
-    except Exception as e:
-        traceback.print_exc()
-        _set_ocr_status(stage="失敗",
-                        error=f"{type(e).__name__}: {e}"[:500])
+        await interaction.channel.send(
+            "クラン戦の登録はこちら。ボタンを押して入力してね"
+            "（複数件は繰り返し押せるよ）",
+            view=ClanBattleRegisterView(interaction.id))
+    except discord.Forbidden:
+        await interaction.response.send_message(
+            "このチャンネル／スレッドにBotが書き込めないよ。"
+            "チャンネルの権限でBotに「チャンネルを見る」と"
+            "「メッセージを送信」を許可してね。",
+            ephemeral=True)
+        return
+    await interaction.response.send_message(
+        "登録ボタンを置いたよ。", ephemeral=True)
+
 
 bot.tree.add_command(decoder)
 bot.tree.add_command(base)
 bot.tree.add_command(highland)
+bot.tree.add_command(war)
 
 
 _view_registered = False
@@ -1993,9 +1924,8 @@ async def on_message(message):
     board channel/thread, move the board under their message."""
     if message.guild is None or message.author.bot:
         return
-    if message.attachments:
-        # クラン戦スクショなら参加表明リスト、OCR部品が無ければ手入力登録ボタン
-        asyncio.create_task(handle_clan_battle_screenshot(message))
+    # 画像には反応しない（クラン戦は /war add か登録ボタンから手動入力。
+    # Highlandsボードの「番号+画像」保存は下で処理する）
     g = guild_data(message.guild.id)
     board = g["decoder_channels"].get(str(message.channel.id))
     base_board = g.get("base_board")
@@ -2073,6 +2003,7 @@ MAP_ADDRESSES_PATH = os.path.join(BASE, "map_addresses.json")
 # 新しいものを先頭に追記する。履歴モーダルの「更新履歴」タブに表示される。
 # date は "YYYY-MM-DD HH:MM" 形式で時刻まで書くこと（今後の追記も同様）。
 CHANGELOG = [
+    {"date": "2026-12-28 10:20", "text": "クラン戦登録を手動入力に変更（/war add・/war boardの登録ボタン、スクショには反応しない）"},
     {"date": "2026-12-28 10:19", "text": "クラン戦はスクショを貼ると「クラン戦を登録」ボタンから手入力で登録できるように追加（参加表明・補欠表示付き）"},
     {"date": "2026-12-28 06:21", "text": "クラン戦スクショ読み取り部品の自動インストールを停止（Bot・マップ安定のため）"},
     {"date": "2026-12-28 06:20", "text": "/decoder reset は管理者じゃなくても実行可能に（警告＋確認ボタン付き）"},
