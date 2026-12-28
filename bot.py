@@ -922,10 +922,10 @@ async def cmd_debug(interaction: discord.Interaction):
 
 # ---------- クラン戦スクショ自動リスト化 ----------
 # Discordにクラン戦画面（CONFLICTS/CLAIMS）のスクショが貼られたらOCRで読み取り、
-# 戦闘ごとに1件ずつ参加表明ボタン付きEmbedを投稿する。普通の画像には反応しない。
+# 戦闘ごとに1件ずつ参加表明ボタン付きEmbedを投稿する。
 # OCR（rapidocr-onnxruntime/Pillow）は遅延import。未導入でもBot全体は落ちない。
-# 起動時pip installが走らない環境（User Uploaded Files ON等）でも使えるよう、
-# 未導入なら画像が来た時にBot自身がpip installしてからOCRを続行する。
+# 未導入の環境では自動インストールせず（CPU/容量でBotを巻き込むため）、
+# 「クラン戦を登録」ボタンから手入力で登録してもらう。
 # Wispbyte無料枠はディスク1GBしかないため、インストール前にpipキャッシュと
 # 途中失敗したOCR関連パッケージを掃除し、opencv-python（GUI付き・重い）の
 # 代わりに opencv-python-headless を使う軽量構成で入れる。
@@ -1452,8 +1452,34 @@ def build_clan_battle_embed(battle):
     if reserve:
         lines = [f"{i}. <@{p.get('id')}>" for i, p in enumerate(reserve, 1)]
         embed.add_field(name="補欠", value="\n".join(lines)[:1024], inline=False)
-    embed.set_footer(text="スクショから自動作成。読み間違いは「修正」ボタンから直せるよ")
+    if battle.get("manual"):
+        embed.set_footer(text="手入力で登録。間違いは「修正」ボタンから直せるよ")
+    else:
+        embed.set_footer(text="スクショから自動作成。読み間違いは「修正」ボタンから直せるよ")
     return embed
+
+
+def _parse_battle_side(text):
+    """「攻撃」「防衛」等の入力を正規化する。判定できなければ None。"""
+    side_text = (text or "").strip()
+    if "防" in side_text or side_text.lower().startswith("def"):
+        return "防衛"
+    if "攻" in side_text or side_text.lower().startswith("att"):
+        return "攻撃"
+    return None
+
+
+def _parse_battle_size(text):
+    """「12v12」等を (表示, 定員) にする。判定できなければ None。"""
+    size_text = (text or "").strip()
+    m = re.search(r"(\d{1,2})\s*v(?:s)?\s*(\d{1,2})", size_text, re.I)
+    if m:
+        capacity = int(m.group(1))
+        return f"{capacity}v{int(m.group(2))}", capacity
+    if size_text.isdigit():
+        capacity = int(size_text)
+        return str(capacity), capacity
+    return None
 
 
 async def _clan_battle_join(interaction, battle_id):
@@ -1516,27 +1542,17 @@ class ClanBattleEditModal(discord.ui.Modal, title="クラン戦を修正"):
             await interaction.response.send_message(
                 "このクラン戦の記録が見つからないよ。", ephemeral=True)
             return
-        side_text = str(self.side_in.value).strip()
-        if "防" in side_text or side_text.lower().startswith("def"):
-            side = "防衛"
-        elif "攻" in side_text or side_text.lower().startswith("att"):
-            side = "攻撃"
-        else:
+        side = _parse_battle_side(str(self.side_in.value))
+        if side is None:
             await interaction.response.send_message(
                 "攻撃/防衛は「攻撃」か「防衛」で入れてね。", ephemeral=True)
             return
-        size_text = str(self.size_in.value).strip()
-        m = re.search(r"(\d{1,2})\s*v(?:s)?\s*(\d{1,2})", size_text, re.I)
-        if m:
-            capacity = int(m.group(1))
-            size = f"{capacity}v{int(m.group(2))}"
-        elif size_text.isdigit():
-            capacity = int(size_text)
-            size = str(capacity)
-        else:
+        parsed_size = _parse_battle_size(str(self.size_in.value))
+        if parsed_size is None:
             await interaction.response.send_message(
                 "人数は「12v12」の形で入れてね。", ephemeral=True)
             return
+        size, capacity = parsed_size
         battle["datetime"] = str(self.datetime_in.value).strip() or "不明"
         battle["place"] = str(self.place_in.value).strip() or "不明"
         battle["side"] = side
@@ -1619,6 +1635,131 @@ class ClanBattleView(discord.ui.View):
         self.add_item(ClanBattleEditButton(battle_id))
 
 
+class ClanBattleRegisterModal(discord.ui.Modal, title="クラン戦を登録"):
+    """OCR部品が無い時の手入力登録。送信のたびに1件投稿する。"""
+
+    def __init__(self, source_message_id=None):
+        super().__init__()
+        self.source_message_id = source_message_id
+        self.datetime_in = discord.ui.TextInput(
+            label="日時", placeholder="例：12/28 21:00", max_length=50,
+            required=False)
+        self.place_in = discord.ui.TextInput(
+            label="場所", placeholder="例：LOOTY BAY BANK", max_length=100,
+            required=False)
+        self.size_in = discord.ui.TextInput(
+            label="人数（例：12v12）", placeholder="12v12", max_length=20,
+            required=False)
+        self.opponent_in = discord.ui.TextInput(
+            label="相手クラン", placeholder="例：[HAMA] HAMAS", max_length=100,
+            required=False)
+        self.side_in = discord.ui.TextInput(
+            label="攻撃/防衛（空欄なら攻撃）", placeholder="攻撃 / 防衛",
+            max_length=10, required=False)
+        for item in (self.datetime_in, self.place_in, self.size_in,
+                     self.opponent_in, self.side_in):
+            self.add_item(item)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if interaction.guild_id is None:
+            await interaction.response.send_message(
+                "サーバーのチャンネルで登録してね。", ephemeral=True)
+            return
+        side_text = str(self.side_in.value or "").strip()
+        side = _parse_battle_side(side_text) if side_text else "攻撃"
+        if side is None:
+            await interaction.response.send_message(
+                "攻撃/防衛は「攻撃」か「防衛」で入れてね（空欄でもいいよ）。",
+                ephemeral=True)
+            return
+        size_text = str(self.size_in.value or "").strip()
+        if size_text:
+            parsed_size = _parse_battle_size(size_text)
+            if parsed_size is None:
+                await interaction.response.send_message(
+                    "人数は「12v12」の形で入れてね（空欄でもいいよ）。",
+                    ephemeral=True)
+                return
+            size, capacity = parsed_size
+        else:
+            size, capacity = "不明", 0
+        battle = {
+            "datetime": str(self.datetime_in.value or "").strip() or "不明",
+            "place": str(self.place_in.value or "").strip() or "不明",
+            "side": side,
+            "size": size,
+            "capacity": capacity,
+            "opponent": _clean_opponent(str(self.opponent_in.value or "")),
+            "participants": [],
+            "manual": True,
+            "channel_id": interaction.channel_id,
+            "source_message_id": self.source_message_id,
+            "created": datetime.now(JST).isoformat(timespec="seconds"),
+        }
+        battle_id = f"m{interaction.id:x}"
+        battles_store = clan_battles_data(interaction.guild_id)
+        battles_store[battle_id] = battle
+        save_data()
+        try:
+            await interaction.response.send_message(
+                embed=build_clan_battle_embed(battle),
+                view=ClanBattleView(battle_id, battle))
+        except Exception as e:
+            print(f"クラン戦Embedの投稿に失敗したよ（{e}）")
+            del battles_store[battle_id]
+            save_data()
+            try:
+                await interaction.followup.send(
+                    "登録の投稿に失敗しちゃった。もう一度試してみて。",
+                    ephemeral=True)
+            except Exception:
+                pass
+            return
+        try:
+            msg = await interaction.original_response()
+            battle["message_id"] = msg.id
+            save_data()
+        except Exception:
+            pass
+
+
+class ClanBattleRegisterButton(
+        discord.ui.DynamicItem[discord.ui.Button],
+        template=r"clanbattle:register:(?P<source_id>\d+)"):
+    """手入力登録ボタン。DynamicItemなのでBot再起動後も効き、何度でも押せる。"""
+
+    def __init__(self, source_id):
+        super().__init__(discord.ui.Button(
+            label="クラン戦を登録", style=discord.ButtonStyle.primary,
+            custom_id=f"clanbattle:register:{source_id}"))
+        self.source_id = int(source_id)
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(match["source_id"])
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(
+            ClanBattleRegisterModal(self.source_id))
+
+
+class ClanBattleRegisterView(discord.ui.View):
+    def __init__(self, source_id):
+        super().__init__(timeout=None)
+        self.add_item(ClanBattleRegisterButton(source_id))
+
+
+def _is_highland_screenshot(message):
+    """Highlandsボードの「番号+画像」保存と競合しないよう判定する。"""
+    if message.guild is None:
+        return False
+    highland_board = guild_data(message.guild.id).get("highland_board")
+    if not highland_board or highland_board.get("channel_id") != message.channel.id:
+        return False
+    m = re.match(r"^(\d{1,2})\b", (message.content or "").strip())
+    return bool(m and 1 <= int(m.group(1)) <= 51)
+
+
 async def handle_clan_battle_screenshot(message):
     """画像添付をOCRし、クラン戦画面なら戦闘ごとにEmbedを投稿する。
     処理状態は _ocr_status に記録し、GET /api/ocr-status で確認できる。"""
@@ -1633,6 +1774,9 @@ async def handle_clan_battle_screenshot(message):
             continue
         image_atts.append(att)
     if not image_atts:
+        return
+    if _is_highland_screenshot(message):
+        # Highlandsの「番号+画像」保存に任せて、こちらでは反応しない
         return
     _set_ocr_status(
         stage="受信",
@@ -1652,15 +1796,21 @@ async def handle_clan_battle_screenshot(message):
     try:
         if not _ocr_libs_available():
             # 自動インストールはしない（CPU/容量でBot・マップを巻き込むため）。
-            # ライブラリが入っている環境でのみOCRする。
-            _set_ocr_status(stage="失敗",
-                            detail="OCRライブラリ未導入（自動インストール停止中）")
+            # 代わりに手入力登録ボタンを出す。押さなければ何も起きず、
+            # 複数件はボタンを繰り返し押して登録できる。
             try:
                 await message.channel.send(
-                    "スクショの読み取りは今止まってるよ（部品が入ってないため）")
+                    "クラン戦のスクショなら、ボタンから登録してね"
+                    "（複数件は繰り返し押せるよ）",
+                    view=ClanBattleRegisterView(message.id))
+                _set_ocr_status(
+                    stage="完了", error="",
+                    detail="OCRライブラリ未導入のため手入力登録ボタンを投稿")
             except Exception as e:
                 _set_ocr_status(
-                    detail=f"未導入メッセージの投稿にも失敗: {e}"[:300])
+                    stage="失敗",
+                    error=f"{type(e).__name__}: {e}"[:500],
+                    detail="手入力登録ボタンの投稿に失敗（権限不足かも）")
             return
         battles_store = clan_battles_data(message.guild.id)
         index = 0
@@ -1808,7 +1958,7 @@ async def on_ready():
         bot.add_view(BaseBoardButtons())
         bot.add_view(HighlandButtons())
         bot.add_dynamic_items(ClanBattleJoinButton, ClanBattleCancelButton,
-                              ClanBattleEditButton)
+                              ClanBattleEditButton, ClanBattleRegisterButton)
         _view_registered = True
     if not _auto_update_started:
         _auto_update_started = True
@@ -1844,7 +1994,7 @@ async def on_message(message):
     if message.guild is None or message.author.bot:
         return
     if message.attachments:
-        # クラン戦スクショなら参加表明リストを出す（普通の画像には反応しない）
+        # クラン戦スクショなら参加表明リスト、OCR部品が無ければ手入力登録ボタン
         asyncio.create_task(handle_clan_battle_screenshot(message))
     g = guild_data(message.guild.id)
     board = g["decoder_channels"].get(str(message.channel.id))
@@ -1923,6 +2073,7 @@ MAP_ADDRESSES_PATH = os.path.join(BASE, "map_addresses.json")
 # 新しいものを先頭に追記する。履歴モーダルの「更新履歴」タブに表示される。
 # date は "YYYY-MM-DD HH:MM" 形式で時刻まで書くこと（今後の追記も同様）。
 CHANGELOG = [
+    {"date": "2026-12-28 10:19", "text": "クラン戦はスクショを貼ると「クラン戦を登録」ボタンから手入力で登録できるように追加（参加表明・補欠表示付き）"},
     {"date": "2026-12-28 06:21", "text": "クラン戦スクショ読み取り部品の自動インストールを停止（Bot・マップ安定のため）"},
     {"date": "2026-12-28 06:20", "text": "/decoder reset は管理者じゃなくても実行可能に（警告＋確認ボタン付き）"},
     {"date": "2026-12-28 05:36", "text": "集計表更新時に消すのは数字の入力文だけに変更（通常の会話は残る）"},
