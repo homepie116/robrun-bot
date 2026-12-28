@@ -1667,22 +1667,30 @@ WAR_PLACES = {
     ],
 }
 
+# 地区（District）の場所。店（Business）と抗争開始時刻が違う。
+WAR_DISTRICTS = {
+    "Highlands", "Rivertown", "Fallrock", "El Peso", "Dustbowl",
+    "Redstone", "Fairfield", "Rustvale", "Loneford", "Cascadas",
+}
+
+# 抗争開始時刻（JST）。店は4時間ごと、地区は深夜の4枠。
+WAR_BUSINESS_TIMES = ["09:30", "13:30", "17:30", "21:30", "01:30", "05:30"]
+WAR_DISTRICT_TIMES = ["03:00", "03:30", "04:00", "04:30"]
+
 
 class ClanBattleRegisterModal(discord.ui.Modal, title="クラン戦を登録"):
-    """選択式登録の最後の入力。場所・人数は選択で決まっているので
-    モーダルは日時・相手クラン・攻撃/防衛だけ。
-    日時は前回の値を初期値に入れて繰り返し入力を減らす。"""
+    """選択式登録の最後の入力。場所・人数・日時は選択で決まっているので
+    モーダルは相手クラン・攻撃/防衛だけ。"""
 
-    def __init__(self, place, size, source_message_id=None, defaults=None):
-        super().__init__(title=f"{size} {place}"[:45])
+    def __init__(self, place, size, datetime_text, source_message_id=None,
+                 defaults=None):
+        super().__init__(title=f"{datetime_text} {size} {place}"[:45])
         self.place = place
         self.size = size
         self.capacity = int(size.split("v")[0])
+        self.datetime_text = datetime_text
         self.source_message_id = source_message_id
         defaults = defaults or {}
-        self.datetime_in = discord.ui.TextInput(
-            label="日時", placeholder="例：12/28 21:00", max_length=50,
-            required=False, default=defaults.get("datetime") or None)
         self.opponent_in = discord.ui.TextInput(
             label="相手クラン", placeholder="例：[HAMA] HAMAS", max_length=100,
             required=False)
@@ -1690,7 +1698,7 @@ class ClanBattleRegisterModal(discord.ui.Modal, title="クラン戦を登録"):
             label="攻撃/防衛（空欄なら攻撃）", placeholder="攻撃 / 防衛",
             max_length=10, required=False,
             default=defaults.get("side") or None)
-        for item in (self.datetime_in, self.opponent_in, self.side_in):
+        for item in (self.opponent_in, self.side_in):
             self.add_item(item)
 
     async def on_submit(self, interaction: discord.Interaction):
@@ -1706,7 +1714,7 @@ class ClanBattleRegisterModal(discord.ui.Modal, title="クラン戦を登録"):
                 ephemeral=True)
             return
         battle = {
-            "datetime": str(self.datetime_in.value or "").strip() or "不明",
+            "datetime": self.datetime_text,
             "place": self.place,
             "side": side,
             "size": self.size,
@@ -1718,10 +1726,9 @@ class ClanBattleRegisterModal(discord.ui.Modal, title="クラン戦を登録"):
             "source_message_id": self.source_message_id,
             "created": datetime.now(JST).isoformat(timespec="seconds"),
         }
-        # 次回登録の初期値として覚える（場所・相手は毎回違うので覚えない）
+        # 次回登録の初期値として覚える（場所・相手・日時は毎回違うので覚えない）
         guild_data(interaction.guild_id).setdefault(
             "war_last_inputs", {})[str(interaction.user.id)] = {
-                "datetime": battle["datetime"] if battle["datetime"] != "不明" else "",
                 "size": self.size,
                 "side": side,
             }
@@ -1758,8 +1765,70 @@ class ClanBattleRegisterModal(discord.ui.Modal, title="クラン戦を登録"):
             pass
 
 
+class ClanBattleTimeButton(discord.ui.Button):
+    """時刻選択。選ぶと登録モーダル（相手クラン・攻撃/防衛だけ）が開く。"""
+
+    def __init__(self, place, size, date_text, time_text,
+                 source_message_id=None):
+        super().__init__(label=time_text, style=discord.ButtonStyle.primary)
+        self.place = place
+        self.size = size
+        self.datetime_text = f"{date_text} {time_text}"
+        self.source_message_id = source_message_id
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(ClanBattleRegisterModal(
+            self.place, self.size, self.datetime_text,
+            self.source_message_id,
+            defaults=_war_last_inputs(interaction.guild_id,
+                                      interaction.user.id)))
+
+
+class ClanBattleTimeView(discord.ui.View):
+    """時刻選択。店か地区かで候補を出し分ける。"""
+
+    def __init__(self, place, size, date_text, source_message_id=None):
+        super().__init__(timeout=300)
+        times = (WAR_DISTRICT_TIMES if place in WAR_DISTRICTS
+                 else WAR_BUSINESS_TIMES)
+        for time_text in times:
+            self.add_item(ClanBattleTimeButton(
+                place, size, date_text, time_text, source_message_id))
+
+
+class ClanBattleDateButton(discord.ui.Button):
+    """日付選択（今日/明日/明後日）。選ぶと時刻選択に進む。"""
+
+    def __init__(self, place, size, label, date_text, source_message_id=None):
+        super().__init__(label=label, style=discord.ButtonStyle.primary)
+        self.place = place
+        self.size = size
+        self.date_text = date_text
+        self.source_message_id = source_message_id
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.edit_message(
+            content=f"{self.size} {self.place} {self.date_text} の時刻を選んでね",
+            view=ClanBattleTimeView(self.place, self.size, self.date_text,
+                                    self.source_message_id))
+
+
+class ClanBattleDateView(discord.ui.View):
+    """日付選択。今日/明日/明後日を実際の日付付きで出す。"""
+
+    def __init__(self, place, size, source_message_id=None):
+        super().__init__(timeout=300)
+        today = datetime.now(JST).date()
+        for offset, name in ((0, "今日"), (1, "明日"), (2, "明後日")):
+            day = today + timedelta(days=offset)
+            date_text = f"{day.month}/{day.day}"
+            self.add_item(ClanBattleDateButton(
+                place, size, f"{name} {date_text}", date_text,
+                source_message_id))
+
+
 class ClanBattlePlaceSelect(discord.ui.Select):
-    """人数に合った場所のセレクトメニュー。選ぶと登録モーダルが開く。"""
+    """人数に合った場所のセレクトメニュー。選ぶと日付選択に進む。"""
 
     def __init__(self, size, source_message_id=None):
         self.size = size
@@ -1770,10 +1839,11 @@ class ClanBattlePlaceSelect(discord.ui.Select):
                      for place in WAR_PLACES[size]])
 
     async def callback(self, interaction: discord.Interaction):
-        await interaction.response.send_modal(ClanBattleRegisterModal(
-            self.values[0], self.size, self.source_message_id,
-            defaults=_war_last_inputs(interaction.guild_id,
-                                      interaction.user.id)))
+        place = self.values[0]
+        await interaction.response.edit_message(
+            content=f"{self.size} {place} の日付を選んでね",
+            view=ClanBattleDateView(place, self.size,
+                                    self.source_message_id))
 
 
 class ClanBattlePlaceView(discord.ui.View):
@@ -1843,7 +1913,7 @@ class ClanBattleRegisterView(discord.ui.View):
 war = app_commands.Group(name="war", description="クラン戦の参加表明")
 
 
-@war.command(name="add", description="クラン戦を登録する（人数と場所を選ぶ）")
+@war.command(name="add", description="クラン戦を登録する（人数・場所・日時を選ぶ）")
 @app_commands.guild_only()
 async def war_add(interaction: discord.Interaction):
     await _start_clan_battle_register(interaction)
@@ -1855,7 +1925,7 @@ async def war_add(interaction: discord.Interaction):
 async def war_board(interaction: discord.Interaction):
     try:
         await interaction.channel.send(
-            "クラン戦の登録はこちら。ボタンを押して人数と場所を選んでね"
+            "クラン戦の登録はこちら。ボタンを押して人数・場所・日時を選んでね"
             "（複数件は繰り返し押せるよ）",
             view=ClanBattleRegisterView(interaction.id))
     except discord.Forbidden:
@@ -2071,6 +2141,7 @@ MAP_ADDRESSES_PATH = os.path.join(BASE, "map_addresses.json")
 # 新しいものを先頭に追記する。履歴モーダルの「更新履歴」タブに表示される。
 # date は "YYYY-MM-DD HH:MM" 形式で時刻まで書くこと（今後の追記も同様）。
 CHANGELOG = [
+    {"date": "2026-12-28 10:29", "text": "クラン戦登録の日時も選択式に変更（日付→時刻を選んで、相手・攻撃/防衛だけ入力）"},
     {"date": "2026-12-28 10:28", "text": "クラン戦登録を選択式に変更（人数→場所を選んで、日時・相手・攻撃/防衛だけ入力）"},
     {"date": "2026-12-28 10:20", "text": "クラン戦登録を手動入力に変更（/war add・/war boardの登録ボタン、スクショには反応しない）"},
     {"date": "2026-12-28 10:19", "text": "クラン戦はスクショを貼ると「クラン戦を登録」ボタンから手入力で登録できるように追加（参加表明・補欠表示付き）"},
