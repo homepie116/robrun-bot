@@ -1482,6 +1482,27 @@ def _parse_battle_size(text):
     return None
 
 
+async def _refresh_clan_battle_message(guild, battle_id, battle):
+    """保存済みのチャンネル/メッセージIDからクラン戦Embedを更新する。"""
+    channel_id = battle.get("channel_id")
+    message_id = battle.get("message_id")
+    if not channel_id or not message_id:
+        return
+    channel = None
+    if guild is not None:
+        channel = guild.get_channel_or_thread(int(channel_id))
+    if channel is None:
+        channel = bot.get_channel(int(channel_id))
+    if channel is None:
+        return
+    try:
+        msg = await channel.fetch_message(int(message_id))
+        await msg.edit(embed=build_clan_battle_embed(battle),
+                       view=ClanBattleView(battle_id, battle))
+    except Exception as e:
+        print(f"クラン戦Embedの更新に失敗したよ（{e}）")
+
+
 async def _clan_battle_join(interaction, battle_id):
     battle = _find_clan_battle(interaction.guild_id, battle_id)
     if battle is None:
@@ -1492,12 +1513,39 @@ async def _clan_battle_join(interaction, battle_id):
     if any(str(p.get("id")) == str(interaction.user.id) for p in participants):
         await interaction.response.send_message("もう参加表明してるよ。", ephemeral=True)
         return
+    # 同じ日時の別のクラン戦に参加していたら、そちらから外して移動する
+    # （補欠も participants に入っているので同じ判定でよい）
+    moved_from = []
+    datetime_text = str(battle.get("datetime") or "").strip()
+    if datetime_text:
+        for other_id, other in clan_battles_data(interaction.guild_id).items():
+            if str(other_id) == str(battle_id) or not isinstance(other, dict):
+                continue
+            if str(other.get("datetime") or "").strip() != datetime_text:
+                continue
+            other_participants = other.get("participants") or []
+            kept = [p for p in other_participants
+                    if str(p.get("id")) != str(interaction.user.id)]
+            if len(kept) != len(other_participants):
+                other["participants"] = kept
+                moved_from.append((other_id, other))
     participants.append({"id": interaction.user.id,
                          "name": interaction.user.display_name})
     save_data()
     await interaction.response.edit_message(
         embed=build_clan_battle_embed(battle),
         view=ClanBattleView(battle_id, battle))
+    for other_id, other in moved_from:
+        await _refresh_clan_battle_message(interaction.guild, other_id, other)
+    if moved_from:
+        places = "、".join(str(other.get("place") or "不明")
+                            for _, other in moved_from)
+        try:
+            await interaction.followup.send(
+                f"同じ日時の「{places}」からは外して、こちらに移動したよ。",
+                ephemeral=True)
+        except Exception:
+            pass
 
 
 async def _clan_battle_cancel(interaction, battle_id):
@@ -2141,6 +2189,7 @@ MAP_ADDRESSES_PATH = os.path.join(BASE, "map_addresses.json")
 # 新しいものを先頭に追記する。履歴モーダルの「更新履歴」タブに表示される。
 # date は "YYYY-MM-DD HH:MM" 形式で時刻まで書くこと（今後の追記も同様）。
 CHANGELOG = [
+    {"date": "2026-12-28 10:31", "text": "同じ日時のクラン戦には一人1つだけ参加可能に変更（別の戦闘に参加すると移動）"},
     {"date": "2026-12-28 10:29", "text": "クラン戦登録の日時も選択式に変更（日付→時刻を選んで、相手・攻撃/防衛だけ入力）"},
     {"date": "2026-12-28 10:28", "text": "クラン戦登録を選択式に変更（人数→場所を選んで、日時・相手・攻撃/防衛だけ入力）"},
     {"date": "2026-12-28 10:20", "text": "クラン戦登録を手動入力に変更（/war add・/war boardの登録ボタン、スクショには反応しない）"},
