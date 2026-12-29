@@ -2189,6 +2189,7 @@ MAP_ADDRESSES_PATH = os.path.join(BASE, "map_addresses.json")
 # 新しいものを先頭に追記する。履歴モーダルの「更新履歴」タブに表示される。
 # date は "YYYY-MM-DD HH:MM" 形式で時刻まで書くこと（今後の追記も同様）。
 CHANGELOG = [
+    {"date": "2026-12-29 19:42", "text": "全部リセットで住所リストも一緒に消えるように変更"},
     {"date": "2026-12-28 15:32", "text": "地区のクラン戦の時刻候補を11:00だけに変更"},
     {"date": "2026-12-28 10:31", "text": "同じ日時のクラン戦には一人1つだけ参加可能に変更（別の戦闘に参加すると移動）"},
     {"date": "2026-12-28 10:29", "text": "クラン戦登録の日時も選択式に変更（日付→時刻を選んで、相手・攻撃/防衛だけ入力）"},
@@ -3076,9 +3077,9 @@ function render(){
  $('resetArea').innerHTML=($('search').value.trim()==='RESET-ALL')
   ?'<button class="danger" id="resetBtn" style="width:100%">全部リセット</button>':'';
  const rb=$('resetBtn');if(rb)rb.onclick=()=>requireAuth(async()=>{
-  if(!confirm('全部リセットする？土地の名前・メモ・家が全部消えて、元に戻せないよ。'))return;
+  if(!confirm('全部リセットする？土地の名前・メモ・家と、住所リストが全部消えて、元に戻せないよ。'))return;
   const r=await fetch('api/reset',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:token})});
-  if(r.ok){DATA={settlements:{}};$('search').value='';closeDetail();render()}
+  if(r.ok){DATA={settlements:{}};ADDRESSES=[];$('search').value='';closeDetail();render()}
   else{const j=await r.json().catch(()=>({}));alert(j.error||'リセットできなかった。')}
  });
  let html='';
@@ -3671,6 +3672,8 @@ async def _map_api_reset(request):
         return _map_json({"ok": False, "error": "BANされているため編集できないよ。"}, status=403)
     MAP_DATA = {"settlements": {}}
     _save_map_data()
+    MAP_ADDRESSES.clear()
+    _save_map_addresses()
     _map_log(user, "reset", "全部リセット")
     return _map_json({"ok": True})
 
